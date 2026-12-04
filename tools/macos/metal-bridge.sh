@@ -951,7 +951,7 @@ static CGSize fit_layer(void)
 // The native MIXVI title bar samples submitted presents independently of the
 // renderer, so it still updates when the game stops presenting.
 static __weak NSView *title_view;
-static bool window_title_enabled;
+static bool window_title_stats;
 static _Atomic u64 title_frames, title_worst_ns;
 
 static void record_title_present(u64 now)
@@ -1008,13 +1008,14 @@ static NSString *title_metric(double value, int precision, NSString *suffix)
     return isfinite(value) ? [NSString stringWithFormat:@"%.*f%@", precision, value, suffix] : @"—";
 }
 
-static void start_window_title(NSView *view)
+static void start_window_title(NSView *view, bool show_stats)
 {
     // Everything that touches AppKit runs on the Wine macOS main thread.
     title_view = view;
     NSString *build = [NSProcessInfo processInfo].environment[@"VICTORY_MAC_TITLE_BUILD"] ?: @"unknown";
     NSString *console = [NSProcessInfo processInfo].environment[@"VICTORY_MAC_TITLE_CONSOLE"] ?: @"—";
-    if (device.registryID) {
+    NSString *identity = [NSString stringWithFormat:@"MIXVI | %@ | %@", build, console];
+    if (show_stats && device.registryID) {
         title_gpu_service = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(device.registryID));
         if (title_gpu_service) atexit(release_title_gpu_service);
     }
@@ -1052,6 +1053,11 @@ static void start_window_title(NSView *view)
         NSView *area = title_label.superview;
         CGFloat width = MAX(32, NSWidth(window.frame) - controls_end - 24);
         if (NSWidth(area.frame) != width) [area setFrameSize:NSMakeSize(width, NSHeight(area.frame))];
+        if (!show_stats) {
+            if (![window.title isEqualToString:identity]) window.title = identity;
+            if (![title_label.stringValue isEqualToString:identity]) title_label.stringValue = identity;
+            return;
+        }
         u64 now = now_ns();
         u64 frames = atomic_load_explicit(&title_frames, memory_order_relaxed);
         u64 worst_ns = atomic_exchange_explicit(&title_worst_ns, 0, memory_order_relaxed);
@@ -1064,8 +1070,8 @@ static void start_window_title(NSView *view)
         previous_frames = frames;
         previous_cpu = cpu;
         window.title = [NSString stringWithFormat:
-            @"MIXVI | %@ | %@ | %@ fps | %@ avg / %@ worst | Mem %@ (GPU %@) | CPU %@ / GPU %@",
-            build, console, title_metric(fps, 1, @""), title_metric(fps > 0 ? 1000.0 / fps : NAN, 1, @" ms"),
+            @"%@ | %@ fps | %@ avg / %@ worst | Mem %@ (GPU %@) | CPU %@ / GPU %@",
+            identity, title_metric(fps, 1, @""), title_metric(fps > 0 ? 1000.0 / fps : NAN, 1, @" ms"),
             title_metric(worst_ns ? worst_ns * 1e-6 : NAN, 1, @" ms"), title_metric(title_footprint_gb(), 1, @" GB"),
             title_metric(device.currentAllocatedSize / 1e9, 1, @""), title_metric(cpu_percent, 0, @"%"),
             title_metric(title_gpu_utilization(), 0, @"%")];
@@ -1110,10 +1116,13 @@ static NTSTATUS make_layer(void *p)
                 return 0;
             }
             const char *setting = getenv("VICTORY_METAL_WINDOW_TITLE");
-            window_title_enabled = setting && strcmp(setting, "1") == 0;
+            const char *hud = getenv("MTL_HUD_ENABLED");
+            bool show_title = setting && strcmp(setting, "1") == 0;
+            bool show_stats = !hud || strcmp(hud, "1") != 0;
+            window_title_stats = show_title && show_stats;
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-                if (window_title_enabled) start_window_title(client_view);
+                if (show_title) start_window_title(client_view, show_stats);
             });
         }
         CGSize size = fit_layer();
@@ -1317,7 +1326,7 @@ static NTSTATUS present(void *p)
         }];
         [commands presentDrawable:drawable];
         [commands commit];
-        if (window_title_enabled) record_title_present(now_ns());
+        if (window_title_stats) record_title_present(now_ns());
         os_unfair_lock_lock(&residency_lock);
         if (residency_added || (residency_removed && (residency_removed >= 64 || (a->frame & 15) == 0))) {
             residency_commit_locked();

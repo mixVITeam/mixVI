@@ -71,7 +71,7 @@ tools/macos/play-main-mac.sh --prebuild "$game_dir/shaders.rpf" --jobs 6
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
 
-Apple's Metal Performance HUD shows FPS, frame timing, and GPU memory use. It is off by default in MIXVI. Enable it for a game launch with `VICTORY_METAL_HUD=1`.
+Apple's Metal Performance HUD shows FPS, frame timing, and GPU memory use. It is off by default in MIXVI. Enable it for a game launch with `VICTORY_METAL_HUD=1`. While the HUD is on, the MIXVI title bar shows the build and console profile.
 
 ```sh
 VICTORY_METAL_HUD=1 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
