@@ -874,6 +874,15 @@ pub fn section_pages() -> usize {
     SECTION_PIECES >> 16
 }
 
+/// Explicit pool choices win. Dedicated buffers can be evicted separately on a
+/// low-memory Mac, while pooled sections share queue-wide heap residency.
+fn pool_metal_sections(configured: Option<&str>, low_memory: bool, physical: Option<u64>) -> bool {
+    match configured {
+        Some(value) => value.trim() != "0",
+        None => !(low_memory && physical.is_some_and(|bytes| bytes != 0 && bytes <= 16 << 30)),
+    }
+}
+
 impl MetalPhysicalHeap {
     /// Allocates a zeroed, resident shared Metal buffer of `len` bytes
     /// (64 KiB aligned), of its own rather than from a pooled heap.
@@ -881,10 +890,17 @@ impl MetalPhysicalHeap {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let pool = std::env::var("VICTORY_METAL_POOL_SECTIONS")
-            .ok()
-            .as_deref()
-            .map_or(true, |v| v.trim() != "0");
+        static POOL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pool = *POOL.get_or_init(|| {
+            let configured = std::env::var("VICTORY_METAL_POOL_SECTIONS").ok();
+            let low_memory = crate::switch::on("VICTORY_METAL_LOW_MEMORY_SECTIONS");
+            let physical = if low_memory && configured.is_none() {
+                crate::release_copies::host::physical()
+            } else {
+                None
+            };
+            pool_metal_sections(configured.as_deref(), low_memory, physical)
+        });
         let m = crate::metal::metal()?;
         let buf = if pool { m.new_buffer(len)? } else { m.new_buffer_exclusive(len)? };
         if !pool {
@@ -1133,6 +1149,20 @@ pub fn unalias_region(base: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn small_mac_dedicated_sections_respect_explicit_pool_choices() {
+        use super::pool_metal_sections;
+
+        let small = Some(16 << 30);
+        assert!(pool_metal_sections(None, false, small));
+        assert!(!pool_metal_sections(None, true, small));
+        assert!(pool_metal_sections(None, true, Some((16 << 30) + 1)));
+        assert!(pool_metal_sections(None, true, None));
+        assert!(pool_metal_sections(None, true, Some(0)));
+        assert!(pool_metal_sections(Some("1"), true, small));
+        assert!(!pool_metal_sections(Some(" 0 "), false, None));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
