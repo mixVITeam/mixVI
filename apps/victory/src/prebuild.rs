@@ -37,6 +37,15 @@ enum Job {
     Compute(usize),
 }
 
+/// A cold cache or a list from a different pack needs the normal full build.
+fn select_early_jobs(todo: &mut Vec<(bool, Job)>, early_only: bool) -> bool {
+    if !early_only || !todo.iter().any(|(later, _)| !later) {
+        return false;
+    }
+    todo.retain(|(later, _)| !later);
+    true
+}
+
 pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let started = Instant::now();
     let native_metal = std::env::var("VICTORY_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
@@ -231,11 +240,18 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         }
     });
     let listed = listed.into_inner();
-    if let Some(file) = keys_only {
+    if let Some(file) = &keys_only {
         std::fs::write(file, lock(&lines).join("\n"))?;
     }
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
-    todo.sort_by_key(|&(later, _)| later);
+    let early_only = native_metal
+        && keys_only.is_none()
+        && std::env::var("VICTORY_METAL_PREBUILD_EARLY_ONLY").is_ok_and(|v| v == "1");
+    if select_early_jobs(&mut todo, early_only) {
+        println!("Metal prebuild: selected {} previously used pack pipelines", todo.len());
+    } else {
+        todo.sort_by_key(|&(later, _)| later);
+    }
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
 
     let next = AtomicUsize::new(0);
@@ -318,4 +334,25 @@ fn program_ids(bytes: &[u8]) -> Vec<([u8; 24], HwStage)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_prebuild_filters_only_when_enabled_and_the_pack_has_a_match() {
+        let jobs = [(true, Job::Graphics(0)), (false, Job::Compute(1)), (true, Job::Compute(2))];
+        let mut full = jobs.to_vec();
+        assert!(!select_early_jobs(&mut full, false));
+        assert_eq!(full.len(), 3);
+
+        let mut early = jobs.to_vec();
+        assert!(select_early_jobs(&mut early, true));
+        assert!(matches!(early.as_slice(), [(false, Job::Compute(1))]));
+
+        let mut cold = vec![(true, Job::Graphics(0))];
+        assert!(!select_early_jobs(&mut cold, true));
+        assert_eq!(cold.len(), 1);
+    }
 }

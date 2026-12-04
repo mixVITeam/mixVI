@@ -104,7 +104,7 @@ fingerprint=$(
 )
 
 receipt="$receipts/$fingerprint.ready"
-if [ -s "$receipt" ]; then
+if [ "${VICTORY_PREWARM_EARLY_ONLY:-0}" != 1 ] && [ -s "$receipt" ]; then
     shader_dir=$(sed -n '1p' "$receipt")
     if has_shader_entries "$shader_dir" && [ -n "$(sed -n '2p' "$receipt")" ] &&
         tail -n +2 "$receipt" | while IFS= read -r archive; do [ -s "$archive" ] || exit 1; done; then
@@ -124,7 +124,8 @@ printf 'Metal prewarm: preparing shaders and pipelines for this build and profil
 printf 'Metal prewarm: log at %s\n' "$log" >&2
 start_loading
 status=0
-"$wine" "$exe" translate "Z:$pack_path" --cache --pipelines >"$log" 2>&1 || status=$?
+VICTORY_METAL_PREBUILD_EARLY_ONLY="${VICTORY_PREWARM_EARLY_ONLY:-0}" \
+    "$wine" "$exe" translate "Z:$pack_path" --cache --pipelines >"$log" 2>&1 || status=$?
 summary=$(sed -n '/^pipelines  *[0-9][0-9]* in the pack, .*: [1-9][0-9]* native Metal pipeline states resolved (complete)$/p' "$log")
 if [ "$status" -ne 0 ]; then
     tail -12 "$log" >&2
@@ -139,8 +140,12 @@ shader_dir=$(sed -n 's/^cache  *\(.*\) ([0-9][0-9]* MB)$/\1/p' "$log")
 shader_dir=$(posix_path "$shader_dir")
 archives=$(list_metal_archives)
 has_shader_entries "$shader_dir" && [ -n "$archives" ] || fail 'prepared shaders or Metal archives are missing'
-stamp=$(mktemp "$receipts/receipt.XXXXXXXX")
-printf '%s\n' "$shader_dir" "$archives" >"$stamp"
-mv -f "$stamp" "$receipt"
+# A partial prewarm must read the learned list again next launch, since the
+# game can add pipeline keys to it after this prebuild exits.
+if [ "${VICTORY_PREWARM_EARLY_ONLY:-0}" != 1 ]; then
+    stamp=$(mktemp "$receipts/receipt.XXXXXXXX")
+    printf '%s\n' "$shader_dir" "$archives" >"$stamp"
+    mv -f "$stamp" "$receipt"
+fi
 printf '%s\n' "$summary" >&2
 finish_loading
