@@ -1144,6 +1144,11 @@ pub(crate) fn note_used(t: &MetalTexture) {
 /// submission recorded while it was last drawn has finished.
 const COPY_MIN_AGE: u64 = 16;
 
+/// Leave room for new draws after crossing the high-water mark.
+fn copy_residency_target(high: u64, low_water: bool) -> u64 {
+    if low_water { high - high.div_ceil(10) } else { high }
+}
+
 /// Takes copies out of the GPU's residency set while the cache is over its
 /// cap, the least recently drawn first (`VICTORY_METAL_TEXTURE_CACHE_MB`).
 ///
@@ -1179,10 +1184,15 @@ pub(crate) fn evict_copies(frame: u64, m: &super::Metal) {
     if resident <= total_high || cands.is_empty() {
         return;
     }
+    static LOW_WATER: OnceLock<bool> = OnceLock::new();
+    let target = copy_residency_target(
+        total_high,
+        *LOW_WATER.get_or_init(|| crate::switch::on("VICTORY_METAL_COPY_LOW_WATER")),
+    );
     cands.sort_unstable_by_key(|&(last, _)| last);
     let mut chosen: Vec<Arc<MetalTexture>> = Vec::new();
     for (_, t) in cands {
-        if resident <= total_high {
+        if resident <= target {
             break;
         }
         resident = resident.saturating_sub(t.est_bytes);
@@ -4489,6 +4499,14 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_residency_low_water_leaves_ten_percent_headroom_when_enabled() {
+        assert_eq!(copy_residency_target(100, false), 100);
+        assert_eq!(copy_residency_target(100, true), 90);
+        assert_eq!(copy_residency_target(1, true), 0);
+        assert_eq!(copy_residency_target(u64::MAX, true), 16_602_069_666_338_596_453);
+    }
 
     #[test]
     fn low_mip_heap_retires_without_disturbing_a_full_copy() {
