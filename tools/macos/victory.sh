@@ -10,6 +10,7 @@
 # setup last; only the build needs it.
 # VICTORY_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs,
 # black-frame reports, frame capture and the other debugging switches).
+# VICTORY_METAL_HUD=1 shows Apple's Metal Performance HUD during play.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -59,5 +60,8 @@ if [ "${VICTORY_PREWARM:-0}" = 1 ] && [ "${1:-}" = run ] && [ "${VICTORY_GPU:-}"
         exit 2
     }
     sh tools/macos/prewarm-metal.sh "$WINE" "$exe" "$3"
+fi
+if [ "${1:-}" = run ] && [ "${VICTORY_METAL_HUD:-0}" = 1 ]; then
+    export MTL_HUD_ENABLED=1
 fi
 exec "$WINE" "$exe" "$@"

@@ -71,6 +71,21 @@ tools/macos/play-main-mac.sh --prebuild "$game_dir/shaders.rpf" --jobs 6
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
 
+Apple's Metal Performance HUD shows FPS, frame timing, and GPU memory use. It is off by default in MIXVI. Enable it for a game launch with `VICTORY_METAL_HUD=1`.
+
+```sh
+VICTORY_METAL_HUD=1 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
+```
+
+Optional Metal tuning:
+
+| Setting | Effect |
+|---|---|
+| `VICTORY_PREWARM_EARLY_ONLY=1` | On launch, builds only pack pipelines recorded in earlier runs. Uses the full pack on a cold cache and keeps the explicit `--prebuild` command available for a full warmup. |
+| `VICTORY_METAL_COPY_LOW_WATER=1` | Evicts eligible resident texture copies toward 90% of their limit once over budget. |
+| `VICTORY_METAL_ARCHIVE_SAVE_SECONDS=30` | Changes the timed archive save from 15 to 30 seconds. The 64-addition threshold and explicit flush still apply. |
+| `VICTORY_METAL_LOW_MEMORY_SECTIONS=1` | On Macs with up to 16 GiB, lets physical sections enter and leave residency independently. An explicit `VICTORY_METAL_POOL_SECTIONS` value takes precedence. |
+
 ## Upstream ViMac benchmarks (1 December 2026)
 
 | | Before ViMac | Earlier ViMac (`m3-no-flat-flags`) | ViMac now (`vimac-res-fix`) |
