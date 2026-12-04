@@ -315,7 +315,7 @@ The native Metal launcher enables a spatial MetalFX pass from 1066×600 internal
 
 `victory translate --cache --pipelines` supports native Metal when `VICTORY_GPU=metal` is set. It resolves shader-pack pipelines through the game's Metal bridge and writes `MTLBinaryArchive` shards to the external cache. Title textures and buffers still use unified memory. With `VICTORY_METAL_WAVE32_MASK_JOINS=1`, the M4 prebuild resolved 27,146 native Metal states out of 28,164 pack records in 66.0 seconds after the shader scan. The other 1,018 records lacked usable metadata or compatible stages. `VICTORY_METAL_PREBUILD_WORKERS` sets worker count.
 
-The 32-lane wave64 shader scan found that `VICTORY_HALVES_LDS_ORDER=1` can emit all but 14 compute programs in the shader pack; 13 remaining failures are ray-tracing shadow lane-mask joins and one is a water simulation descriptor read. The native Metal archive was rebuilt with that pass, but its 600p in-game check regressed to a blurred first scene at 1.5 FPS / 680 ms and 12.5 GB HUD RAM. The launcher therefore leaves it off until its performance cost is understood. The run log and screenshot are outside Git at `/tmp/mixvi-lds-order-600p-scene.log` and `/tmp/mixvi-lds-order-600p-scene-2.png`. The native Metal FPS HUD is explicitly enabled by the launcher; per-five-second native GPU/frame telemetry is retained in run logs.
+The 32-lane wave64 shader scan found that `VICTORY_HALVES_LDS_ORDER=1` can emit all but 14 compute programs in the shader pack; 13 remaining failures are ray-tracing shadow lane-mask joins and one is a water simulation descriptor read. The native Metal archive was rebuilt with that pass, but its 600p in-game check regressed to a blurred first scene at 1.5 FPS / 680 ms and 12.5 GB HUD RAM. The launcher therefore leaves it off until its performance cost is understood. The run log and screenshot are outside Git at `/tmp/mixvi-lds-order-600p-scene.log` and `/tmp/mixvi-lds-order-600p-scene-2.png`. The MIXVI window title shows live performance, and run logs retain five-second GPU and frame telemetry.
 
 The original MIXVI source plan named [VIctory macOS Halfwave 50](https://github.com/julianships/VIctory-macOS-halfwave50) as its main source, with [3r1 Native Metal](https://github.com/fabriziodee/3r1-Native-Metal) and [GTA6 Native macOS Metal Rust](https://github.com/Deya012/gta6-native-macos-metal-rust) as code and optimization references. This ViMac checkout has its own fork lineage, documented below. Any code carried over from those three references must be reviewed for compatibility, license, and attribution before it is described as incorporated.
 
@@ -345,7 +345,7 @@ This fork adds an opt-in **native Metal GPU backend (`VICTORY_GPU=metal`)** on t
 ## Status (30 November 2026)
 
 **What this fork adds (with `VICTORY_GPU=metal`):**
-- Direct Metal command encoding, descriptor heap mirroring, two-level GPU page table, depth/stencil compute-writable twins, indirect draw/dispatch clamping, and `CAMetalLayer` presentation with an optional live FPS HUD overlay (`VICTORY_METAL_FPS_OVERLAY=0` to disable).
+- Direct Metal command encoding, descriptor heap mirroring, two-level GPU page table, depth/stencil compute-writable twins, indirect draw/dispatch clamping, and `CAMetalLayer` presentation.
 - Zero-copy XMem physical-section heaps backed by shared `MTLBuffer`s (`mach_vm_remap` / direct `SYS_mmap` detach with no per-page wineserver view churn) and GPU-synchronized deferred unmapping.
 - Load-time translation of `CLZERO` clear loops (`VICTORY_NATIVE_CLEAR_LOOPS=1`) and SSE4a `insertq` (`VICTORY_NATIVE_SSE4A=1`) to native instructions instead of exception traps.
 - Linked mesh+pixel shader disk caching, row-band parallel texture detiling, blit-based depth-twin sync, layered render targets/clears, `ClearUnorderedAccessView*`, GPU indirect `RECTANGLE_LIST` expansion, `VICTORY_EXPOSURE_REALTIME`, `VICTORY_ALPHA_LIGHT`, and `VICTORY_TEXTURE_BACK` readbacks (`gpu_errors=0`).
@@ -485,7 +485,7 @@ You need:
    VICTORY_NATIVE_CLEAR_LOOPS=1 VICTORY_NATIVE_SSE4A=1 \
    tools/macos/play-main-mac.sh <the game's executable> --console series-s
    ```
-   Set `VICTORY_METAL_FPS_OVERLAY=0` to hide the top-left FPS HUD pill, or `VICTORY_METAL_NO_CACHE=1` to bypass the on-disk Metal IR / binary archive cache.
+   The MIXVI profile puts live FPS, frame times, and resource usage in the macOS window title. Set `VICTORY_METAL_NO_CACHE=1` to bypass the on-disk Metal IR / binary archive cache.
 
    On a Mac with less than 32 GB of memory the backend keeps less pipeline state in memory by itself: three shader compiles at a time instead of two thirds of the processors, one binary archive shard open at first (the rest are opened as compiles miss), and 96 converted programs kept instead of 512. `VICTORY_METAL_PIPELINE_WORKERS=<n>` sets the compiles at once (`0` makes every pipeline on the game's own thread), `VICTORY_METAL_ARCHIVE_SHARDS=<n>` the shards opened at first (`0`, all), and `VICTORY_METAL_IR_CACHE_ENTRIES=<n>` the converted programs kept (`0`, no cap); each is read once, and each logs what it decided.
 

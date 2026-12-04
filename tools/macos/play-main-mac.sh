@@ -19,6 +19,7 @@ if [ "${VICTORY_MIXVI_PROFILE:-0}" = 1 ]; then
   d VICTORY_GPU metal
   d VICTORY_DIAGNOSTICS 1
   d VICTORY_PREWARM 1
+  d VICTORY_METAL_WINDOW_TITLE 1
   d VICTORY_OUTPUT 1280x720
   d VICTORY_UI_SIZE 1280x720
   d VICTORY_RENDER_SCALE 0.833334
@@ -57,7 +58,6 @@ fi
 # otherwise the game falls back to a missing bridge and misses the prebuilt
 # MTLBinaryArchive even though the files are present.
 if [ "${VICTORY_GPU:-}" = metal ]; then
-  d VICTORY_METAL_FPS_OVERLAY 1
   d VICTORY_DOF_SKIP 1
   d VICTORY_METAL_WAVE32_MASK_JOINS 1
   d VICTORY_METAL_ORDER_COMPLETION 1
@@ -72,6 +72,22 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   d VICTORY_METAL_HISTOGRAM_SYNC 1
   script_dir="$(cd "$(dirname "$0")" && pwd)"
   repo_root="$(cd "$script_dir/../.." && pwd)"
+  if [ "${VICTORY_METAL_WINDOW_TITLE:-0}" = 1 ] && [ "$prebuild" = 0 ]; then
+    commit=$(git -C "$repo_root" rev-parse --short HEAD 2>/dev/null) || commit=unknown
+    branch=$(git -C "$repo_root" symbolic-ref --short -q HEAD 2>/dev/null) || branch=detached
+    [ "$branch" = main ] || commit="$commit ($branch)"
+    export VICTORY_MAC_TITLE_BUILD="$commit"
+    export VICTORY_MAC_TITLE_CONSOLE="Series X"
+    previous=
+    for arg in "$@"; do
+      case "$previous:$arg" in
+        *:--) break ;;
+        --console:series-s|*:--console=series-s) export VICTORY_MAC_TITLE_CONSOLE="Series S" ;;
+        --console:series-x|*:--console=series-x) export VICTORY_MAC_TITLE_CONSOLE="Series X" ;;
+      esac
+      previous="$arg"
+    done
+  fi
   metal_root="${VICTORY_METAL_BRIDGE_DIR:-$repo_root/target/metal}"
   metal_dll="$metal_root/x86_64-windows/victory_metal.dll"
   metal_so="$metal_root/x86_64-unix/victory_metal.so"

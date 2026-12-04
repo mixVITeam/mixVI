@@ -26,7 +26,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework Foundation <<'OBJC'
+    -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -framework IOKit <<'OBJC'
 // The unix side of VIctory's Metal backend. Wine calls these entries from
 // victory.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -37,6 +37,8 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 // 64-bit word, released by the release entry. Both halves share one address
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
+#import <AppKit/AppKit.h>
+#import <IOKit/IOKitLib.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
@@ -55,6 +57,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <string.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -943,6 +946,137 @@ static CGSize fit_layer(void)
     return size;
 }
 
+// The native MIXVI title bar samples submitted presents independently of the
+// renderer, so it still updates when the game stops presenting.
+static __weak NSView *title_view;
+static bool window_title_enabled;
+static _Atomic u64 title_frames, title_worst_ns;
+
+static void record_title_present(u64 now)
+{
+    // Present commits hold submit_lock.
+    static u64 previous_present_ns;
+    if (previous_present_ns) {
+        u64 elapsed = now - previous_present_ns;
+        u64 worst = atomic_load_explicit(&title_worst_ns, memory_order_relaxed);
+        while (elapsed > worst &&
+               !atomic_compare_exchange_weak_explicit(&title_worst_ns, &worst, elapsed,
+                                                      memory_order_relaxed, memory_order_relaxed)) {}
+    }
+    previous_present_ns = now;
+    atomic_fetch_add_explicit(&title_frames, 1, memory_order_relaxed);
+}
+
+static double title_cpu_seconds(void)
+{
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage)) return NAN;
+    return usage.ru_utime.tv_sec + usage.ru_stime.tv_sec +
+           (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) * 1e-6;
+}
+
+static double title_footprint_gb(void)
+{
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS ||
+        count < TASK_VM_INFO_REV1_COUNT) return NAN;
+    return info.phys_footprint / 1e9;
+}
+
+static io_service_t title_gpu_service;
+
+static void release_title_gpu_service(void)
+{
+    if (title_gpu_service) IOObjectRelease(title_gpu_service);
+}
+
+static double title_gpu_utilization(void)
+{
+    if (!title_gpu_service) return NAN;
+    id stats = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+        title_gpu_service, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0));
+    if (![stats isKindOfClass:NSDictionary.class]) return NAN;
+    id value = stats[@"Device Utilization %"];
+    return [value isKindOfClass:NSNumber.class] ? [value doubleValue] : NAN;
+}
+
+static NSString *title_metric(double value, int precision, NSString *suffix)
+{
+    return isfinite(value) ? [NSString stringWithFormat:@"%.*f%@", precision, value, suffix] : @"—";
+}
+
+static void start_window_title(NSView *view)
+{
+    // Everything that touches AppKit runs on the Wine macOS main thread.
+    title_view = view;
+    NSString *build = [NSProcessInfo processInfo].environment[@"VICTORY_MAC_TITLE_BUILD"] ?: @"unknown";
+    NSString *console = [NSProcessInfo processInfo].environment[@"VICTORY_MAC_TITLE_CONSOLE"] ?: @"—";
+    if (device.registryID) {
+        title_gpu_service = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(device.registryID));
+        if (title_gpu_service) atexit(release_title_gpu_service);
+    }
+    __block u64 previous_ns = 0, previous_frames = 0;
+    __block double previous_cpu = NAN;
+    __block __weak NSWindow *accessory_window;
+    __block NSTextField *title_label;
+
+    void (^update)(void) = ^{
+        NSWindow *window = title_view.window;
+        if (!window) return;
+        if (accessory_window != window) {
+            title_label = [NSTextField labelWithString:@""];
+            title_label.font = [NSFont titleBarFontOfSize:0];
+            title_label.alignment = NSTextAlignmentLeft;
+            title_label.lineBreakMode = NSLineBreakByTruncatingTail;
+            title_label.translatesAutoresizingMaskIntoConstraints = NO;
+
+            NSView *area = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 120, 22)];
+            [area addSubview:title_label];
+            [NSLayoutConstraint activateConstraints:@[
+                [title_label.leadingAnchor constraintEqualToAnchor:area.leadingAnchor constant:8],
+                [title_label.trailingAnchor constraintEqualToAnchor:area.trailingAnchor constant:-8],
+                [title_label.centerYAnchor constraintEqualToAnchor:area.centerYAnchor],
+            ]];
+            NSTitlebarAccessoryViewController *accessory = [NSTitlebarAccessoryViewController new];
+            accessory.layoutAttribute = NSLayoutAttributeLeft;
+            accessory.view = area;
+            window.titleVisibility = NSWindowTitleHidden;
+            [window addTitlebarAccessoryViewController:accessory];
+            accessory_window = window;
+        }
+        NSButton *zoom = [window standardWindowButton:NSWindowZoomButton];
+        CGFloat controls_end = zoom ? NSMaxX([zoom convertRect:zoom.bounds toView:nil]) : 0;
+        NSView *area = title_label.superview;
+        CGFloat width = MAX(32, NSWidth(window.frame) - controls_end - 24);
+        if (NSWidth(area.frame) != width) [area setFrameSize:NSMakeSize(width, NSHeight(area.frame))];
+        u64 now = now_ns();
+        u64 frames = atomic_load_explicit(&title_frames, memory_order_relaxed);
+        u64 worst_ns = atomic_exchange_explicit(&title_worst_ns, 0, memory_order_relaxed);
+        double cpu = title_cpu_seconds();
+        double elapsed = previous_ns ? (now - previous_ns) * 1e-9 : 0;
+        double fps = elapsed > 0 && frames ? (frames - previous_frames) / elapsed : NAN;
+        double capacity = elapsed * [NSProcessInfo processInfo].activeProcessorCount;
+        double cpu_percent = capacity > 0 ? 100 * (cpu - previous_cpu) / capacity : NAN;
+        previous_ns = now;
+        previous_frames = frames;
+        previous_cpu = cpu;
+        window.title = [NSString stringWithFormat:
+            @"MIXVI | %@ | %@ | %@ fps | %@ avg / %@ worst | Mem %@ (GPU %@) | CPU %@ / GPU %@",
+            build, console, title_metric(fps, 1, @""), title_metric(fps > 0 ? 1000.0 / fps : NAN, 1, @" ms"),
+            title_metric(worst_ns ? worst_ns * 1e-6 : NAN, 1, @" ms"), title_metric(title_footprint_gb(), 1, @" GB"),
+            title_metric(device.currentAllocatedSize / 1e9, 1, @""), title_metric(cpu_percent, 0, @"%"),
+            title_metric(title_gpu_utilization(), 0, @"%")];
+        title_label.stringValue = window.title;
+    };
+    update();
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *tick) {
+        (void)tick;
+        update();
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -965,6 +1099,7 @@ static NTSTATUS make_layer(void *p)
                 return 0;
             }
             void *view = *(void **)((char *)data + 24);
+            NSView *client_view = (__bridge NSView *)view;
             metal_view = view ? macdrv->view_create_metal_view(view, (__bridge void *)device) : NULL;
             layer = metal_view ? (__bridge CAMetalLayer *)macdrv->view_get_metal_layer(metal_view) : nil;
             macdrv->release_win_data(data);
@@ -972,8 +1107,11 @@ static NTSTATUS make_layer(void *p)
                 SAY(a->err, view ? "no Metal layer on the window's view" : "the window has no view yet");
                 return 0;
             }
+            const char *setting = getenv("VICTORY_METAL_WINDOW_TITLE");
+            window_title_enabled = setting && strcmp(setting, "1") == 0;
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                if (window_title_enabled) start_window_title(client_view);
             });
         }
         CGSize size = fit_layer();
@@ -984,17 +1122,9 @@ static NTSTATUS make_layer(void *p)
     return 0;
 }
 
-// The present pass: a full-screen triangle that samples the plane at the
-// nearest texel centre for each drawable pixel (composite.rs's rule), plus
-// an optional live FPS HUD pill (disable with VICTORY_METAL_FPS_OVERLAY=0).
-static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
-struct fps_hud_uniform {
-    float rect[4];
-    float inv_target[4];
-    float color[4];
-    uint32_t count0, fps_chars, count1, pad1;
-    uint8_t chars[64];
-};
+// The present pass samples the plane at the nearest texel centre for each
+// drawable pixel (composite.rs's rule).
+static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline;
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -1012,238 +1142,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
     "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
     "    return plane.read(at);\n"
-    "}\n"
-    "struct FpsHud {\n"
-    "    float4 rect;\n"
-    "    float4 inv_target;\n"
-    "    float4 color;\n"
-    "    uint count0, fps_chars, count1, pad1;\n"
-    "    uchar chars[64];\n"
-    "};\n"
-    "constant uchar kHudGlyphs[26][7] = {\n"
-    "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
-    "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
-    "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
-    "    {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E},\n" // 3
-    "    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},\n" // 4
-    "    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},\n" // 5
-    "    {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E},\n" // 6
-    "    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},\n" // 7
-    "    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},\n" // 8
-    "    {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E},\n" // 9
-    "    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C},\n" // 10: .
-    "    {0x00,0x00,0x00,0x00,0x00,0x00,0x00},\n" // 11: space
-    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},\n" // 12: F
-    "    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},\n" // 13: P
-    "    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},\n" // 14: S
-    "    {0x00,0x00,0x1A,0x15,0x15,0x11,0x11},\n" // 15: m
-    "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 16: s
-    "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 17: -
-    "    {0x00,0x00,0x00,0x04,0x00,0x00,0x00},\n" // 18: dot sep
-    "    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},\n" // 19: C
-    "    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 20: U
-    "    {0x18,0x19,0x02,0x04,0x08,0x13,0x03},\n" // 21: %
-    "    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},\n" // 22: R
-    "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 23: A
-    "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
-    "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 25: G
-    "};\n"
-    "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
-    "    if (gp.x < 0 || gp.y < 0) return false;\n"
-    "    uint row, ry, cnt;\n"
-    "    if (gp.y < 7) {\n"
-    "        row = 0u; ry = uint(gp.y); cnt = h.count0;\n"
-    "    } else if (gp.y >= 10 && gp.y < 17) {\n"
-    "        row = 1u; ry = uint(gp.y - 10); cnt = h.count1;\n"
-    "    } else {\n"
-    "        return false;\n"
-    "    }\n"
-    "    uint ci = uint(gp.x) / 6u;\n"
-    "    uint gx = uint(gp.x) % 6u;\n"
-    "    if (ci >= cnt || gx >= 5u) return false;\n"
-    "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 26u) return false;\n"
-    "    row_out = row;\n"
-    "    ci_out = ci;\n"
-    "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
-    "}\n"
-    "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
-    "    const float2 c[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };\n"
-    "    float2 k = c[id];\n"
-    "    float2 px = h.rect.xy + k * h.rect.zw;\n"
-    "    float2 ndc = float2(px.x * h.inv_target.x * 2.0 - 1.0, 1.0 - px.y * h.inv_target.y * 2.0);\n"
-    "    V o; o.position = float4(ndc, 0.0, 1.0); o.uv = k * h.rect.zw; return o;\n"
-    "}\n"
-    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
-    "    float sc = h.inv_target.z;\n"
-    "    float radius = 3.5 * sc;\n"
-    "    float2 half_sz = h.rect.zw * 0.5;\n"
-    "    float2 q = abs(v.uv - half_sz) - (half_sz - radius);\n"
-    "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
-    "    if (d > 0.5) discard_fragment();\n"
-    "    float edge_a = clamp(0.5 - d, 0.0, 1.0);\n"
-    "    float border = smoothstep(-1.5, -0.5, d);\n"
-    "    float4 bg = mix(float4(0.05, 0.07, 0.10, 0.76), float4(1.0, 1.0, 1.0, 0.24), border);\n"
-    "    bg.a *= edge_a;\n"
-    "    int2 gp = int2(floor((v.uv - float2(5.0 * sc, 3.0 * sc)) / sc));\n"
-    "    uint row = 0, ci = 0;\n"
-    "    if (hud_hit(gp, h, row, ci)) {\n"
-    "        float3 fg = (row == 0u) ? ((ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94)) : float3(0.76, 0.84, 0.92);\n"
-    "        return float4(fg, 0.98 * edge_a);\n"
-    "    }\n"
-    "    uint srow = 0, sci = 0;\n"
-    "    if (hud_hit(gp - int2(1, 1), h, srow, sci)) {\n"
-    "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
-    "    }\n"
-    "    return bg;\n"
     "}\n";
-
-static int fps_overlay_enabled(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("VICTORY_METAL_FPS_OVERLAY");
-        on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
-    }
-    return on;
-}
-
-static uint8_t hud_char_code(char ch)
-{
-    if (ch >= '0' && ch <= '9') return (uint8_t)(ch - '0');
-    switch (ch) {
-    case '.': return 10;
-    case ' ': return 11;
-    case 'F': return 12;
-    case 'P': return 13;
-    case 'S': return 14;
-    case 'm': return 15;
-    case 's': return 16;
-    case '-': return 17;
-    case '|': return 18;
-    case 'C': return 19;
-    case 'U': return 20;
-    case '%': return 21;
-    case 'R': return 22;
-    case 'A': return 23;
-    case 'M': return 24;
-    case 'G': return 25;
-    default:  return 11;
-    }
-}
-
-static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h)
-{
-    static u64 ts[64];
-    static int head = 0, count = 0;
-    static double disp_fps = -1.0, disp_ms = -1.0;
-    static double disp_cpu = -1.0, disp_ram_gb = -1.0;
-    static u64 last_update = 0, last_sys_update = 0;
-    static int have_cpu = 0;
-    static u64 prev_active = 0, prev_total = 0;
-
-    u64 now = now_ns();
-    ts[head] = now;
-    head = (head + 1) & 63;
-    if (count < 64) count++;
-
-    if (count >= 2 && (last_update == 0 || now - last_update >= 200000000ull)) {
-        // Walk back up to ~500 ms (at least 2 samples) for a smooth live reading.
-        int n = 1;
-        u64 oldest = now;
-        for (int i = 1; i < count; i++) {
-            u64 t = ts[(head - 1 - i) & 63];
-            if (now - t > 500000000ull && n >= 2) break;
-            oldest = t;
-            n++;
-        }
-        if (n >= 2 && now > oldest) {
-            double dt = (double)(now - oldest) * 1e-9;
-            disp_fps = (double)(n - 1) / dt;
-            disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
-            last_update = now;
-        }
-    }
-
-    if (last_sys_update == 0 || now - last_sys_update >= 500000000ull) {
-        last_sys_update = now;
-        host_cpu_load_info_data_t cpu;
-        mach_msg_type_number_t ccnt = HOST_CPU_LOAD_INFO_COUNT;
-        if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &ccnt) == KERN_SUCCESS) {
-            u64 active = (u64)cpu.cpu_ticks[CPU_STATE_USER]
-                       + (u64)cpu.cpu_ticks[CPU_STATE_SYSTEM]
-                       + (u64)cpu.cpu_ticks[CPU_STATE_NICE];
-            u64 total = active + (u64)cpu.cpu_ticks[CPU_STATE_IDLE];
-            if (have_cpu && total > prev_total) {
-                double pct = 100.0 * (double)(active - prev_active) / (double)(total - prev_total);
-                if (pct < 0.0) pct = 0.0;
-                if (pct > 100.0) pct = 100.0;
-                disp_cpu = pct;
-            }
-            prev_active = active;
-            prev_total = total;
-            have_cpu = 1;
-        }
-        task_vm_info_data_t vm;
-        mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) == KERN_SUCCESS) {
-            u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
-            disp_ram_gb = (double)bytes / 1073741824.0;
-        }
-    }
-
-    char row0[32], row1[32];
-    int fps_len = 8;
-    if (disp_fps >= 0.0) {
-        double f = disp_fps > 999.9 ? 999.9 : disp_fps;
-        double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        snprintf(row0, sizeof(row0), "%4.1f FPS | %4.1f ms", f, m);
-    } else {
-        snprintf(row0, sizeof(row0), "--.- FPS | --.- ms");
-    }
-    if (disp_cpu >= 0.0 && disp_ram_gb >= 0.0) {
-        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
-        snprintf(row1, sizeof(row1), "CPU %3.0f%% | RAM %4.1fG", disp_cpu, r);
-    } else if (disp_ram_gb >= 0.0) {
-        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
-        snprintf(row1, sizeof(row1), "CPU  --%% | RAM %4.1fG", r);
-    } else {
-        snprintf(row1, sizeof(row1), "CPU  --%% | RAM --.-G");
-    }
-
-    memset(hud, 0, sizeof(*hud));
-    uint32_t len0 = (uint32_t)strlen(row0);
-    uint32_t len1 = (uint32_t)strlen(row1);
-    if (len0 > 32) len0 = 32;
-    if (len1 > 32) len1 = 32;
-    for (uint32_t i = 0; i < len0; i++) hud->chars[i] = hud_char_code(row0[i]);
-    for (uint32_t i = 0; i < len1; i++) hud->chars[32u + i] = hud_char_code(row1[i]);
-    hud->count0 = len0;
-    hud->fps_chars = (uint32_t)fps_len;
-    hud->count1 = len1;
-
-    uint32_t max_len = len0 > len1 ? len0 : len1;
-    float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
-    float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
-    float box_h = (17.0f + 6.0f) * sc;
-    float margin = 6.0f * sc;
-    hud->rect[0] = margin;
-    hud->rect[1] = margin;
-    hud->rect[2] = box_w;
-    hud->rect[3] = box_h;
-    hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
-    hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
-    hud->inv_target[2] = sc;
-    hud->inv_target[3] = 0.0f;
-
-    if (disp_fps < 0.0 || disp_fps >= 28.0) {
-        hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
-    } else if (disp_fps >= 20.0) {
-        hud->color[0] = 1.00f; hud->color[1] = 0.82f; hud->color[2] = 0.25f; hud->color[3] = 1.0f;
-    } else {
-        hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
-    }
-}
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
 {
@@ -1267,10 +1166,6 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
     d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
     overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-    // Live FPS HUD overlay (drawn on top of game & UI overlay).
-    d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
-    d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
-    fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
 }
 
@@ -1304,7 +1199,6 @@ static NTSTATUS present(void *p)
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderPipelineState> pipeline = a->texture ? make_present_pipeline() : nil;
-        if (!pipeline && fps_overlay_enabled()) make_present_pipeline();
         if (pipeline) {
             pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
         } else {
@@ -1409,14 +1303,6 @@ static NTSTATUS present(void *p)
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
         }
-        if (fps_overlay_enabled() && fps_hud_pipeline) {
-            struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height);
-            [encoder setRenderPipelineState:fps_hud_pipeline];
-            [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-        }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -1429,6 +1315,7 @@ static NTSTATUS present(void *p)
         }];
         [commands presentDrawable:drawable];
         [commands commit];
+        if (window_title_enabled) record_title_present(now_ns());
         os_unfair_lock_lock(&residency_lock);
         if (residency_added || (residency_removed && (residency_removed >= 64 || (a->frame & 15) == 0))) {
             residency_commit_locked();
