@@ -403,7 +403,9 @@ static void mark_archive_dirty_on_queue(void)
         return;
     }
     if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC), archive_save_queue, ^{
+        u64 seconds = env_u64("VICTORY_METAL_ARCHIVE_SAVE_SECONDS", 15);
+        if (!seconds || seconds > 600) seconds = 15;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), archive_save_queue, ^{
             @autoreleasepool {
                 save_archive_on_queue();
             }
