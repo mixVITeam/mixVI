@@ -543,11 +543,8 @@ pub(crate) fn evict_idle_targets(frame: u64) -> u64 {
 /// What the copy cache of the title's textures may hold:
 /// `VICTORY_METAL_TEXTURE_CACHE_MB` bytes, and how much of it may be textures
 /// no live descriptor slot views (a quarter of it). Below 32 GB of memory the
-/// cache defaults to 2304 MiB, where the title's wraps already take much of
-/// the device's working set; on a larger Mac it is 3 GiB, as before. A small
-/// Mac with 20 GB or more (`metal_residency::roomy_mac`) gets 5 GiB: on a
-/// 24 GB M5 that took the refused copies in the opening from 43 to 0 and the
-/// textures left on smaller mips from 5055 to 4078.
+/// cache defaults to 1 GiB, where the title's wraps already take much of the
+/// device's working set; on a larger Mac it is 3 GiB, as before.
 fn cache_limits() -> (u64, u64, u64) {
     static LIMITS: OnceLock<(u64, u64, u64)> = OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -555,9 +552,7 @@ fn cache_limits() -> (u64, u64, u64) {
         let total = match std::env::var("VICTORY_METAL_TEXTURE_CACHE_MB").ok().as_deref() {
             Some(value) => value.trim().parse::<u64>().map_or(0, |mb| mb << 20),
             None => {
-                if crate::metal_residency::roomy_mac() {
-                    5120 << 20
-                } else if small {
+                if small {
                     2304 << 20
                 } else {
                     3 << 30
@@ -873,9 +868,7 @@ fn low_detail_bytes() -> u64 {
 /// copies (`VICTORY_METAL_TEXTURE_FULL_PCT`, 0..=85). On <32 GB Macs, keeping
 /// full-res speculative copies to 25% of the cap leaves 62.5% of the cap for
 /// thousands of crisp low-detail copies and 1-mip LUTs/skin textures so
-/// nothing gets purged to black during gameplay. A small Mac with 20 GB or
-/// more keeps the larger Mac's 75%: with its 5 GiB cache that left 2535
-/// textures on smaller mips in the opening, against 4078 at 25%.
+/// nothing gets purged to black during gameplay.
 fn full_speculative_limit(cap: u64) -> u64 {
     #[cfg(test)]
     if TEST_CAP.load(Ordering::Acquire) != 0 {
@@ -883,7 +876,7 @@ fn full_speculative_limit(cap: u64) -> u64 {
     }
     static PCT: OnceLock<u64> = OnceLock::new();
     let pct = *PCT.get_or_init(|| {
-        let default_pct = if crate::metal_residency::small_mac() && !crate::metal_residency::roomy_mac() { 25 } else { 75 };
+        let default_pct = if crate::metal_residency::small_mac() { 25 } else { 75 };
         match std::env::var("VICTORY_METAL_TEXTURE_FULL_PCT").ok().as_deref() {
             Some(v) => v.trim().parse::<u64>().map_or(default_pct, |p| p.min(85)),
             None => default_pct,

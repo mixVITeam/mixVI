@@ -64,14 +64,9 @@ On `main`, six and eight DirectStorage workers reduced the worst measured stall 
 
 ## Run the measured MIXVI profile
 
-Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. Wine hosts the x86-64 game and runtime under Rosetta 2. MIXVI submits graphics directly to Metal with `VICTORY_GPU=metal` and uses Apple's Metal IR Converter for shaders. The profile renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.
+Follow the [MIXVI reproduction guide](docs/reproduce-mixvi.md) to build the native Metal bridge, set up your local title files and prepare the shader and pipeline caches. Use the private MIXVI checkout on `main`. Wine hosts the x86-64 game and runtime under Rosetta 2. The Series S profile renders at 1066×600 and presents at 1920×1080 with spatial MetalFX.
 
-```sh
-export VICTORY_MIXVI_PROFILE=1
-game_dir=/Volumes/KINGSTON/GTAXbox.v1.0.2.1
-tools/macos/play-main-mac.sh --prebuild "$game_dir/shaders.rpf" --jobs 6
-tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
-```
+The guide includes the M4 opening test windows, the optional storage and memory settings, and the logs to check when results differ between machines.
 
 ## Upstream ViMac benchmarks (1 December 2026)
 
@@ -458,6 +453,8 @@ Know another one? Tell us in [issue #1](https://github.com/halfwave50/VIctory-ma
 
 ## Try it
 
+For MIXVI on `main`, follow the [native Metal setup and reproduction guide](docs/reproduce-mixvi.md). The setup below is preserved for the historical upstream ViMac runs.
+
 You need:
 - An Apple Silicon Mac. Confirmed working with 16 GB (MacBook Air M5) and up; see "Tested on".
 - macOS 15 or newer.
@@ -482,7 +479,7 @@ You need:
    ```
    Or build and enable this fork's **native Metal backend (`VICTORY_GPU=metal`)**:
    ```bash
-   # Build victory_metal.so (macOS arm64 unix lib) and victory_metal.dll (PE stub)
+   # Build the x86-64 macOS victory_metal.so and Windows victory_metal.dll
    sh tools/macos/metal-bridge.sh target/metal <path-to-x86_64-w64-mingw32-clang>
 
    # Launch with native Metal, load-time CLZERO/SSE4a translation, and Apple's libmetalirconverter

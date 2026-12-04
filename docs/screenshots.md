@@ -160,3 +160,11 @@ In `prison-cut-current-levels-20261204-185106-053353-pppc-control-storage-10-sto
 In `prison-cut-current-levels-20261204-190931-506533-pppc-control-storage-10-story-superseded-spans/0`, `native-5938.png` is the 1066×600 pre-MetalFX composite and `post/` holds matching depth and base-color captures. `window-990.jpg` shows the missing ceiling at the aim prompt before the first Metal error, and `window-1100.jpg` shows the exposed sky during the slowdown. The captures stay outside Git.
 
 In `prison-cut-current-levels-20261204-192940-925536-pppc-control-storage-10-story-baseline-exclusive-sections/0`, `window-980.jpg` shows the overexposed office face and black areas. `window-1070.jpg` shows missing torso geometry at the bank aim prompt with exclusive physical sections. This configuration was not adopted.
+
+### Wider physical section comparison
+
+In the local replay folders beginning `prison-cut-current-levels-20261205-000311-296433` and `prison-cut-current-levels-20261205-000610-698886`, compare `window-163.jpg` and `window-168.jpg` in each folder's `0` subdirectory. Both show Lucia at the prison window with missing shoulder geometry. The 64 MiB trial lacks the papers visible beside the control window. The captures include the Metal HUD readings. [Measurements](../CONTINUE-WITH-AI.md#wider-physical-sections)
+
+### Residency changes without heap statistics
+
+In the local replay folders beginning `prison-cut-current-levels-20261205-001502-775750` and `prison-cut-current-levels-20261205-001802-734142`, `0/window-168.jpg` shows the yard surrounding the window where the prison wall should be. Both captures include the Metal HUD. [Measurements](../CONTINUE-WITH-AI.md#residency-changes-without-heap-statistics)
