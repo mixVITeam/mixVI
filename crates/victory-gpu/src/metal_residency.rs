@@ -177,6 +177,8 @@ static SETTINGS: OnceLock<Option<Settings>> = OnceLock::new();
 static SMALL: OnceLock<bool> = OnceLock::new();
 /// The device's working set in bytes, as the bridge reported it at start-up.
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+/// The Mac's physical memory in bytes, as [`announce`] was given it.
+static PHYSICAL: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn settings() -> Option<Settings> {
     SETTINGS.get().copied().flatten()
@@ -193,9 +195,22 @@ pub(crate) fn small_mac() -> bool {
     SMALL.get().copied().unwrap_or(false)
 }
 
+/// A small Mac with at least this much memory has room for a larger texture
+/// cache: on a 24 GB M5 the device held 13.6 GiB of a 17.7 GiB working set
+/// with the larger cache, against 11.4 GiB with the small Mac's.
+const ROOMY_MAC: u64 = 20 << 30;
+
+/// Whether this is a small Mac with room to spare (20 GB to under 32 GB):
+/// the texture cache's defaults are larger there
+/// (`crate::metal::texture`). Unknown memory counts as not roomy.
+pub(crate) fn roomy_mac() -> bool {
+    small_mac() && PHYSICAL.load(Ordering::Relaxed) >= ROOMY_MAC
+}
+
 /// Reads and reports the two switches. Called once the device is up, with
 /// its memory (`physical` bytes, `working_set` bytes of GPU memory).
 pub(crate) fn announce(physical: u64, working_set: u64) {
+    PHYSICAL.store(physical, Ordering::Relaxed);
     let small = *SMALL.get_or_init(|| physical != 0 && physical < SMALL_MAC);
     WORKING_SET.store(working_set, Ordering::Relaxed);
     let settings = SETTINGS.get_or_init(|| {

@@ -100,8 +100,9 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   d VICTORY_METAL_CACHE "$HOME/Library/Caches/MIXVI/Radicle"
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative full-chain copies so they leave room for sampled textures and
-  # smaller-mip fallbacks in unified memory. This matches texture.rs on small Macs.
-  if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 34359738368 ]; then
+  # smaller-mip fallbacks in unified memory. This matches texture.rs on small Macs
+  # under 20 GB; from 20 GB texture.rs keeps its larger cache and 75%.
+  if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 21474836480 ]; then
     d VICTORY_METAL_TEXTURE_FULL_PCT 25
   fi
   # The native Metal path follows the requested 600p -> 1080p MetalFX target.
@@ -160,6 +161,9 @@ d VICTORY_PAD_REARM 1;            d VICTORY_PAD_RUMBLE 0
 d VICTORY_SLOT_STEPS batch;       d VICTORY_QUAD_SWAP 1
 d VICTORY_VETTED_PAGES 1;         d VICTORY_WATCH_RUNS 1
 d VICTORY_VIEW_INLINE all
+# Skips the logo and intro movies (about 11 s sooner to the first scene on a 24 GB M5).
+# Set VICTORY_SKIP_BINK=0 to watch them.
+d VICTORY_SKIP_BINK 1
 # Presses Enter on the first screens (20, 30 and 40 s in). Set VICTORY_KEYS= to turn it off.
 d VICTORY_KEYS 20:Enter,30:Enter,40:Enter
 # Series S profile (--console series-s): show the world's plane, with the subtitles drawn over it.
