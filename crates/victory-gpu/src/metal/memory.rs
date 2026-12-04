@@ -383,7 +383,9 @@ fn span_for_root_view(
     if cur <= va {
         return None;
     }
+    let _span_build;
     let (mut wrap, new_handle) = if same_section {
+        _span_build = None;
         (
             Wrap {
                 len: run_len,
@@ -401,6 +403,20 @@ fn span_for_root_view(
         )
     } else {
         let m = super::metal()?;
+        _span_build = begin_span_creation(run_start);
+        if _span_build.is_some() {
+            let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+            let exact = (run_start, run_len);
+            if let Some(key) = find_key(&spans, cur).or_else(|| spans.contains_key(&exact).then_some(exact)) {
+                let existing = spans.get_mut(&key).unwrap();
+                if existing.id.is_none() {
+                    existing.id = super::pages::add_pair(existing.gpu, existing.len as u64);
+                }
+                stamp(existing);
+                AVOIDED_SPAN_CREATIONS.note_created(run_len);
+                return Some(place_of(key.0, existing));
+            }
+        }
         let made = wrap_writable(m, run_start, run_len)?;
         (
             Wrap {
@@ -456,6 +472,7 @@ fn span_for_root_view(
         }
     };
     if let Some((m, handle)) = new_handle {
+        RACED_SPAN_CREATIONS.note_created(run_len);
         m.release(handle);
     }
     existing
@@ -471,6 +488,21 @@ fn span_for_root_view(
 static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new());
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Serialize a native span allocation and its publication by backing start.
+/// Lock order is `WRAPS` (read), then the stripe, then `SPANS`. Never acquire
+/// a stripe while holding `SPANS`, and leave span lookups free of stripes.
+fn begin_span_creation(start: usize) -> Option<std::sync::MutexGuard<'static, ()>> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SERIALIZE_SPAN_CREATION")) {
+        return None;
+    }
+    const STRIPES: usize = 128;
+    static CREATION: [Mutex<()>; STRIPES] = [const { Mutex::new(()) }; STRIPES];
+    let page = start >> 16;
+    let stripe = (page ^ (page >> 7)) & (STRIPES - 1);
+    Some(CREATION[stripe].lock().unwrap_or_else(|err| err.into_inner()))
+}
 
 /// Cumulative creations of native buffers over several title mappings. A
 /// virtual span reuses an existing buffer and does not count as an allocation.
@@ -504,6 +536,8 @@ fn trace_span_creations() -> bool {
 static ROOT_BUFFER_SPANS: SpanCreations = SpanCreations::new();
 static ROOT_WINDOW_SPANS: SpanCreations = SpanCreations::new();
 static DIRECT_SPANS: SpanCreations = SpanCreations::new();
+static RACED_SPAN_CREATIONS: SpanCreations = SpanCreations::new();
+static AVOIDED_SPAN_CREATIONS: SpanCreations = SpanCreations::new();
 
 #[derive(Clone, Copy, Default)]
 struct CachedWrap {
@@ -783,7 +817,9 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     // physical-section MTLBuffer. Record a virtual span (zero Metal wrap, zero
     // residency churn) so unmapping any constituent view still invalidates
     // slots/typed views made from it.
+    let mut _span_build;
     let (run_start, run_len, wrap, new_handle) = if same_section {
+        _span_build = None;
         (
             first,
             orig_run_len,
@@ -837,9 +873,26 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         }
         let coal_len = run_end - run_start;
         let m = super::metal()?;
+        _span_build = begin_span_creation(run_start);
+        if _span_build.is_some() {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(p) = find_span(&spans) {
+                AVOIDED_SPAN_CREATIONS.note_created(coal_len);
+                return Some(p);
+            }
+        }
         let (final_start, final_len, made) = if let Some(made) = wrap_writable(m, run_start, coal_len) {
             (run_start, coal_len, made)
         } else if run_start != first || coal_len != orig_run_len {
+            drop(_span_build.take());
+            _span_build = begin_span_creation(first);
+            if _span_build.is_some() {
+                let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = find_span(&spans) {
+                    AVOIDED_SPAN_CREATIONS.note_created(orig_run_len);
+                    return Some(p);
+                }
+            }
             let made = wrap_writable(m, first, orig_run_len)?;
             (first, orig_run_len, made)
         } else {
@@ -893,6 +946,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         // Another thread raced and inserted a covering span first; nobody
         // has seen `made.handle` yet, so release it immediately.
         if let Some((m, handle)) = new_handle {
+            RACED_SPAN_CREATIONS.note_created(run_len);
             m.release(handle);
         }
         return Some(p);
@@ -2054,9 +2108,12 @@ fn log_memory_breakdown() {
         let (root_buffer_count, root_buffer_mib) = ROOT_BUFFER_SPANS.totals();
         let (root_window_count, root_window_mib) = ROOT_WINDOW_SPANS.totals();
         let (direct_count, direct_mib) = DIRECT_SPANS.totals();
+        let (raced_count, raced_mib) = RACED_SPAN_CREATIONS.totals();
+        let (avoided_count, avoided_mib) = AVOIDED_SPAN_CREATIONS.totals();
         tracing::info!(
             root_buffer_count, root_buffer_mib, root_window_count, root_window_mib,
-            direct_count, direct_mib, "metal span creations"
+            direct_count, direct_mib, raced_count, raced_mib, avoided_count, avoided_mib,
+            "metal span creations"
         );
     }
 }
@@ -2778,6 +2835,57 @@ mod tests {
             assert!(!spans.contains_key(&(base, 3 * PART)), "longer span removed on unwrap");
         }
         // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn simultaneous_root_and_direct_requests_share_one_owned_span() {
+        let _held = counting_tests();
+        if super::super::metal().is_none() {
+            println!("SKIPPED simultaneous_root_and_direct_requests_share_one_owned_span: no Metal bridge");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PART: usize = 1 << 20;
+        const LEN: usize = 4 * PART;
+        const WORKERS: usize = 8;
+        // SAFETY: this reservation is used only by the test and its scoped workers.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        for offset in (0..LEN).step_by(PART) {
+            wrap(base + offset, PART);
+        }
+
+        let raced_before = RACED_SPAN_CREATIONS.count.load(Ordering::Relaxed);
+        let started = std::sync::Barrier::new(WORKERS);
+        let places = std::thread::scope(|scope| {
+            (0..WORKERS)
+                .map(|worker| {
+                    let started = &started;
+                    scope.spawn(move || {
+                        let map = WRAPS.read().unwrap();
+                        started.wait();
+                        if worker % 2 == 0 {
+                            span_for_root_view(&map, base, base, base + LEN, base, true, false)
+                        } else {
+                            span(&map, base, LEN)
+                        }.expect("covering Metal buffer")
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        assert!(places.iter().all(|p| p.handle == places[0].handle && p.gpu == places[0].gpu));
+        assert!(places.iter().step_by(2).all(|p| p.id.is_some() && p.id == places[0].id));
+        assert_eq!(SPANS.read().unwrap()[&(base, LEN)].handle, places[0].handle);
+        if trace_span_creations() && crate::switch::on("VICTORY_METAL_SERIALIZE_SPAN_CREATION") {
+            assert_eq!(RACED_SPAN_CREATIONS.count.load(Ordering::Relaxed), raced_before);
+        }
+        unwrap(base, LEN);
+        // SAFETY: the workers have exited and no GPU command references the pages.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
