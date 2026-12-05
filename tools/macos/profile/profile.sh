@@ -180,7 +180,6 @@ for spec in $sorted; do
             --attach "$game_pid" --time-limit "${secs}s" --output "$wdir/game.trace" \
             > "$wdir/xctrace.log" 2>&1 &
         trace_pid=$!
-        vmmap "$game_pid" > "$wdir/vmmap.txt" 2>/dev/null || true
         sample "$game_pid" "$sample_seconds" -file "$wdir/game.sample.txt" > /dev/null 2>&1 ||
             say "sample failed; the CPU section will be empty"
         for _ in $(seq 1 $(( secs + 60 ))); do
