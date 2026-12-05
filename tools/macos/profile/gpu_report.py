@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""GPU time per pass and per shader from a 'Game Performance' trace.
+
+    gpu_report.py <trace> <out-dir> [--json out.json]
+
+Metal's own trace data is the only reliable source of GPU time on this Mac
+(`Metal System Trace` records nothing here, and the M5 Pro refuses counter
+samples at encoder boundaries). `metal-gpu-intervals` holds one row per GPU
+execution interval with its duration and encoder id; the encoders table holds
+the same ids with the labels `metal-bridge.sh` sets under
+`VICTORY_METAL_PROFILE_LABELS=1` (`c<handle>` for a compute encoder, `r<handle>`
+for a render one, `blit`, `present`, `metalfx`). Joining the two attributes GPU
+time to the label, and the Rust side's `metal pipeline identity` lines turn a
+handle into shader hashes.
+"""
+
+import json
+import sys
+
+import trace_tables
+
+
+def _num(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return 0
+
+
+def summarize(trace, out_dir, frames_hint=0):
+    encoders = trace_tables.load(trace, out_dir, "metal-application-encoders-list")
+    gpu = trace_tables.load(trace, out_dir, "metal-gpu-intervals")
+    assignments = trace_tables.load(trace, out_dir, "metal-command-buffer-frame-assignment")
+    by_encoder = {row["encoder-id"]: row for row in encoders if row.get("encoder-id")}
+    presents = sum(1 for row in assignments if row.get("has-present") not in ("", "0"))
+    frames = {row.get("frame-number") for row in encoders if row.get("frame-number") not in ("", None, "0")}
+    # The game's own frame counter is the frame count the split divides by: a
+    # trace of a title that presents through a CAMetalLayer assigns frames to
+    # command buffers, and this build's presents are the frame boundaries.
+    frame_count = frames_hint or presents or len(frames) or 0
+
+    labels = {}
+    for row in gpu:
+        encoder = by_encoder.get(row.get("encoder-id"))
+        if encoder is None:
+            label, buffer_label, frame = "?unjoined", "?", _num(row.get("frame-number"))
+        else:
+            label = encoder.get("encoder-label") or "(unlabelled)"
+            buffer_label = encoder.get("cmdbuffer-label") or "?"
+            frame = _num(encoder.get("frame-number"))
+        entry = labels.setdefault(label, {
+            "gpu_ns": 0, "intervals": 0, "channel": row.get("channel-name", "?"),
+            "frames": set(), "buffers": set(), "encode_ns": 0, "encoders": 0,
+        })
+        entry["gpu_ns"] += _num(row.get("duration"))
+        entry["intervals"] += 1
+        entry["frames"].add(frame)
+        entry["buffers"].add(buffer_label)
+    for encoder in encoders:
+        label = encoder.get("encoder-label") or "(unlabelled)"
+        entry = labels.setdefault(label, {
+            "gpu_ns": 0, "intervals": 0, "channel": "?", "frames": set(),
+            "buffers": set(), "encode_ns": 0, "encoders": 0,
+        })
+        entry["encode_ns"] += _num(encoder.get("duration"))
+        entry["encoders"] += 1
+    # Encode time is CPU time per encoder, so it divides by frames, not by encoders.
+    per_frame = frame_count or 1
+    rows = []
+    for label, entry in labels.items():
+        rows.append({
+            "label": label,
+            "channel": entry["channel"],
+            "gpu_ms_total": entry["gpu_ns"] / 1e6,
+            "gpu_ms_per_frame": entry["gpu_ns"] / 1e6 / per_frame,
+            "encode_ms_per_frame": entry["encode_ns"] / 1e6 / per_frame,
+            "intervals_per_frame": entry["intervals"] / per_frame,
+            "encoders_per_frame": entry["encoders"] / per_frame,
+            "buffers": len(entry["buffers"]),
+        })
+    rows.sort(key=lambda row: -row["gpu_ms_per_frame"])
+    total_ns = sum(entry["gpu_ns"] for entry in labels.values())
+    total_encode = sum(entry["encode_ns"] for entry in labels.values())
+    return {
+        "frames": frame_count,
+        "frames_from_trace": presents or len(frames),
+        "presents": presents,
+        "gpu_ms_per_frame_total": total_ns / 1e6 / per_frame,
+        "encode_ms_per_frame_total": total_encode / 1e6 / per_frame,
+        "encoders": len(encoders),
+        "intervals": len(gpu),
+        "labels": rows,
+    }
+
+
+def main(argv):
+    if len(argv) < 3:
+        sys.exit(__doc__)
+    out = argv[argv.index("--json") + 1] if "--json" in argv else None
+    hint = int(argv[argv.index("--frames") + 1]) if "--frames" in argv else 0
+    result = summarize(argv[1], argv[2], hint)
+    if out:
+        with open(out, "w") as handle:
+            json.dump(result, handle, indent=1)
+    print(f"frames {result['frames']}  presents {result['presents']}  "
+          f"gpu {result['gpu_ms_per_frame_total']:.1f} ms/frame  "
+          f"encode {result['encode_ms_per_frame_total']:.1f} ms/frame")
+    for row in result["labels"][:25]:
+        print(f"{row['gpu_ms_per_frame']:7.2f} ms {row['channel']:8s} "
+              f"{row['intervals_per_frame']:7.1f} iv/f {row['encoders_per_frame']:6.1f} enc/f "
+              f"{row['encode_ms_per_frame']:6.2f} ms enc  {row['label']}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

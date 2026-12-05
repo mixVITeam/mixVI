@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Writes one markdown profile report from a profile.sh run.
+
+    report.py --dir <run dir> --report <file.md> --log <game.log> ...
+
+Inputs are the log the launcher wrote (epoch-prefixed by profile.sh), the
+Instruments tables under <dir>/tables, and the `sample` output. The report
+answers "where does each frame's time go" with four sections: the frame budget
+from the game's own `metal frame summary` line, GPU time per pass and per shader
+from Instruments, CPU top functions and per-thread time from `sample`, and what
+the run could not measure on this Mac.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+
+import cpu_report
+import gpu_report
+import trace_tables
+
+FIELD = re.compile(r'(\w+)=("([^"]*)"|\S+)')
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+# Per-frame means the game prints every five seconds, and the fields worth
+# averaging across a window.
+SUMMARY_FIELDS = (
+    "frame", "fps", "frame_ms", "gpu_ms", "upload_ms", "sync_ms", "pump_ms",
+    "encode_ms", "reap_ms", "complete_ms", "present_ms",
+)
+BRIDGE_FIELDS = (
+    "cbs", "enc", "enc_c", "enc_r", "enc_b", "disp", "draw", "bar_c", "bar_r",
+    "res_commit", "t_lock", "t_scr", "t_enc", "t_res", "t_com", "tlab",
+)
+
+
+def read_log(path, start=0, end=None):
+    """The run's log between two byte offsets, colours removed, one line each."""
+    with open(path, "rb") as handle:
+        handle.seek(start)
+        data = handle.read(None if end is None else max(end - start, 0))
+    return [ANSI.sub("", line).rstrip() for line in data.decode("utf-8", "replace").splitlines()]
+
+
+def fields(text):
+    return {name: value for name, value, _ in FIELD.findall(text)}
+
+
+def number(mapping, name):
+    try:
+        return float(mapping.get(name, ""))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def frame_budget(lines):
+    """Means of the game's per-five-second frame summary over the window."""
+    summaries = [fields(text) for text in lines if "metal frame summary" in text]
+    if not summaries:
+        return {}
+    mean = {}
+    for name in SUMMARY_FIELDS:
+        values = [number(summary, name) for summary in summaries if name in summary]
+        if values:
+            mean[name] = sum(values) / len(values)
+    frames = [number(summary, "frame") for summary in summaries if "frame" in summary]
+    if len(frames) > 1:
+        mean["frames_counted"] = frames[-1] - frames[0]
+    mean["summaries"] = len(summaries)
+    return mean
+
+
+def bridge_lines(lines):
+    """The bridge's own per-five-second line, split into its fields."""
+    out = []
+    for text in lines:
+        if "stats/frame" not in text:
+            continue
+        row = {}
+        for name, value in re.findall(r"([a-z_]+)=([0-9.]+)", text):
+            row[name] = float(value)
+        found = re.search(r"enc\(c=([\d.]+) r=([\d.]+) b=([\d.]+)\)", text)
+        if found:
+            row["enc_c"], row["enc_r"], row["enc_b"] = (float(x) for x in found.groups())
+        found = re.search(r"bar\(c=([\d.]+) r=([\d.]+)\)", text)
+        if found:
+            row["bar_c"], row["bar_r"] = (float(x) for x in found.groups())
+        found = re.search(r"t_ms\(lock=([\d.]+) scr=([\d.]+) enc=([\d.]+) res=([\d.]+) com=([\d.]+)\)", text)
+        if found:
+            row["t_lock"], row["t_scr"], row["t_enc"], row["t_res"], row["t_com"] = (float(x) for x in found.groups())
+        out.append(row)
+    return out
+
+
+def mean_of(rows, name):
+    values = [row[name] for row in rows if name in row]
+    return sum(values) / len(values) if values else 0.0
+
+
+IDENTITY = re.compile(r'handle=(\d+)\s+stages=\[(.*?)\]')
+STAGE = re.compile(r'"([^":]+):([0-9a-f]+)"')
+
+
+def pipeline_identities(lines):
+    """handle -> [(stage, shader hash)] from the Rust side's identity line."""
+    table = {}
+    for text in lines:
+        if "metal pipeline identity" not in text:
+            continue
+        found = IDENTITY.search(text)
+        if not found:
+            continue
+        table[found.group(1)] = STAGE.findall(found.group(2))
+    return table
+
+
+def labels(lines, path):
+    """All pipeline identities the run printed, outside the window too.
+
+    A pipeline is made once, usually while the scene loads, so the map has to be
+    read from the whole run, not only the profiled seconds.
+    """
+    return pipeline_identities(whole_log(path))
+
+
+_epoch_cache = {}
+
+
+def whole_log(path):
+    if path not in _epoch_cache:
+        _epoch_cache[path] = read_log(path)
+    return _epoch_cache[path]
+
+
+def symbolize(rows, exe, repo, count=40):
+    """Names the module-relative addresses of `rows` in place."""
+    wanted = [row for row in rows if row["marker"]][:count]
+    if not wanted or not exe or not os.path.exists(exe):
+        return
+    probe = os.path.join(os.path.dirname(exe) or ".", ".profile-symbolize.txt")
+    with open(probe, "w") as handle:
+        handle.write("\n".join(row["marker"] for row in wanted) + "\n")
+    script = os.path.join(repo, "tools", "macos", "symbolize-profile.sh")
+    try:
+        done = subprocess.run([script, probe, exe], text=True, capture_output=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return
+    named = {}
+    for line in done.stdout.splitlines():
+        found = re.search(r"\[(victory\.exe\+0x[0-9a-f]+) = (.*)\]", line)
+        if found:
+            named[found.group(1).lower()] = found.group(2)
+    for row in wanted:
+        row["symbol"] = named.get(row["marker"].lower(), "")
+
+
+def table(headers, rows):
+    out = ["| " + " | ".join(headers) + " |", "|" + "|".join(["---"] * len(headers)) + "|"]
+    out.extend("| " + " | ".join(str(cell) for cell in row) + " |" for row in rows)
+    return "\n".join(out)
+
+
+def gpu_section(args, window):
+    if args.trace_on != "1" or not os.path.isdir(args.trace):
+        return "Instruments was not run for this window (`--no-trace`), so there is no GPU split.\n"
+    hint = int(number(window, "frames_counted"))
+    result = gpu_report.summarize(args.trace, os.path.join(args.dir, "tables"), hint)
+    identities = labels(window, args.log)
+    parts = []
+    parts.append(f"Traced frames: {result['frames']} (Instruments saw "
+                 f"{result['frames_from_trace']} presents/command-buffer frames). "
+                 f"GPU work summed over the window: {result['gpu_ms_per_frame_total']:.1f} ms per frame; "
+                 f"CPU encode time: {result['encode_ms_per_frame_total']:.1f} ms per frame; "
+                 f"{result['encoders']} encoders, {result['intervals']} GPU intervals.\n")
+    if result["presents"] == 0:
+        parts.append("Instruments assigned no frame numbers to this run's command buffers, so the "
+                     "per-frame columns divide by the game's own frame counter.\n")
+    rows = []
+    for row in result["labels"][:20]:
+        stages = identities.get(row["label"][1:], []) if row["label"][:1] in "cr" else []
+        shader = ", ".join(f"{stage}:{hash}" for stage, hash in stages) or "-"
+        rows.append([
+            f"`{row['label']}`",
+            row["channel"],
+            f"{row['gpu_ms_per_frame']:.2f}",
+            f"{row['gpu_ms_total']:.1f}",
+            f"{row['intervals_per_frame']:.1f}",
+            f"{row['encoders_per_frame']:.1f}",
+            f"{row['encode_ms_per_frame']:.2f}",
+            shader,
+        ])
+    parts.append(table(
+        ["label", "channel", "GPU ms/frame", "GPU ms total", "intervals/frame",
+         "encoders/frame", "CPU encode ms/frame", "shader (stage:hash)"],
+        rows,
+    ))
+    by_channel = {}
+    for row in result["labels"]:
+        by_channel[row["channel"]] = by_channel.get(row["channel"], 0.0) + row["gpu_ms_per_frame"]
+    parts.append("\nBy channel, ms per frame: "
+                 + ", ".join(f"{name} {value:.1f}" for name, value in sorted(by_channel.items(), key=lambda kv: -kv[1])) + ".")
+    with open(os.path.join(args.dir, "gpu.json"), "w") as handle:
+        json.dump({"summary": result, "identities": identities}, handle, indent=1)
+    return "\n".join(parts) + "\n"
+
+
+def cpu_section(args):
+    if not os.path.exists(args.sample):
+        return "No `sample` output for this window.\n"
+    report = cpu_report.parse(open(args.sample, errors="replace").read())
+    modules = [image["image"].lstrip("+") for image in report["images"]]
+    module = "victory.exe" if "victory.exe" in modules else (modules[0] if modules else "victory.exe")
+    top = cpu_report.top(report, module, 20)
+    symbolize(top["rows"], args.exe, args.repo)
+    parts = [f"`sample` covered {top['total_samples']} samples across {len(report['threads'])} threads; "
+             f"module `{module}`"
+             + (" (named through `tools/macos/symbolize-profile.sh`)" if top["base"] is not None
+                else " (no image range in the sample report: addresses left numeric)")
+             + ".\n"]
+    rows = []
+    for row in top["rows"]:
+        rows.append([
+            f"{row['percent']:.2f}%",
+            row["own"],
+            f"`{row['marker'] or '-'}`",
+            (row.get("symbol") or row["name"])[:120],
+            row["waiting"] or "-",
+        ])
+    parts.append(table(["own %", "samples", "address", "function", "in a wait"], rows))
+    threads = cpu_report.per_thread(report, 20)
+    parts.append("\n" + table(
+        ["own samples", "total samples", "thread"],
+        [[row["own"], row["total"], row["name"][:90]] for row in threads],
+    ))
+    with open(os.path.join(args.dir, "cpu.json"), "w") as handle:
+        json.dump({"top": top, "threads": threads}, handle, indent=1)
+    return "\n".join(parts) + "\n"
+
+
+def build(args):
+    window = read_log(args.log, args.offset_start, args.offset_end)
+    before = read_log(args.log, max(args.offset_start - 400_000, 0), args.offset_start)[-600:]
+    budget = frame_budget(window)
+    bridge = bridge_lines(window)
+    earlier = frame_budget(before)
+    parts = []
+    parts.append(f"# MIXVI profile {os.path.basename(args.report).replace('profile-', '').replace('.md', '')}\n")
+    parts.append(f"- commit `{args.commit}`, window `{args.window_spec}` from the {args.anchor} "
+                 f"({'epoch ' + str(args.window_start)} to {args.window_end}, "
+                 f"{args.window_end - args.window_start}s)")
+    parts.append(f"- game log: `{args.log}`; trace: `{args.trace}`; sample: `{args.sample}`")
+    if budget:
+        parts.append(f"- {budget.get('summaries', 0)} frame summaries in the window; "
+                     f"**{budget.get('fps', 0):.2f} fps**, {budget.get('frame_ms', 0):.1f} ms a frame, "
+                     f"of which GPU {budget.get('gpu_ms', 0):.1f} ms and CPU encode {budget.get('encode_ms', 0):.1f} ms")
+    if earlier.get("fps"):
+        parts.append(f"- the 60 s before the window: {earlier.get('fps', 0):.2f} fps, "
+                     f"{earlier.get('frame_ms', 0):.1f} ms a frame")
+    parts.append("")
+    parts.append("## The frame budget (the game's own line)\n")
+    if budget:
+        parts.append(table(
+            ["field", "ms per frame"],
+            [[name, f"{budget[name]:.2f}"] for name in
+             ("frame_ms", "gpu_ms", "upload_ms", "sync_ms", "pump_ms", "encode_ms", "reap_ms",
+              "complete_ms", "present_ms") if name in budget],
+        ))
+        parts.append("\n`gpu_ms` sums the command buffers' own GPU intervals, so overlapping work counts "
+                     "twice; `encode_ms` is CPU time spent encoding. `frame_ms - gpu_ms` is what the title "
+                     "spends outside the GPU.\n")
+    else:
+        parts.append("No `metal frame summary` line landed inside the window.\n")
+    if bridge:
+        rows = [
+            ["command buffers", f"{mean_of(bridge, 'cbs'):.2f}"],
+            ["encoders (compute / render / blit)",
+             f"{mean_of(bridge, 'enc_c'):.1f} / {mean_of(bridge, 'enc_r'):.1f} / {mean_of(bridge, 'enc_b'):.1f}"],
+            ["dispatches", f"{mean_of(bridge, 'disp'):.1f}"],
+            ["draws", f"{mean_of(bridge, 'draw'):.1f}"],
+            ["barriers (compute / render)", f"{mean_of(bridge, 'bar_c'):.1f} / {mean_of(bridge, 'bar_r'):.1f}"],
+            ["residency commits", f"{mean_of(bridge, 'res_commit'):.2f}"],
+            ["submit lock wait (ms)", f"{mean_of(bridge, 't_lock'):.2f}"],
+            ["scratch (ms)", f"{mean_of(bridge, 't_scr'):.2f}"],
+            ["encode (ms)", f"{mean_of(bridge, 't_enc'):.2f}"],
+            ["residency (ms)", f"{mean_of(bridge, 't_res'):.2f}"],
+            ["completion (ms)", f"{mean_of(bridge, 't_com'):.2f}"],
+            ["TLAB bytes", f"{mean_of(bridge, 'tlab'):.0f}"],
+        ]
+        parts.append("\nThe bridge's `stats/frame`, averaged over the window (per frame):\n")
+        parts.append(table(["counter", "per frame"], rows))
+        parts.append("")
+    parts.append("## GPU: time per pass and per shader (Instruments)\n")
+    parts.append(gpu_section(args, budget))
+    parts.append("## CPU: where the threads' time goes (`sample`)\n")
+    parts.append(cpu_section(args))
+    parts.append("## What this Mac cannot measure, and what the profiler falls back to\n")
+    parts.append(
+        "- `Metal System Trace` records no data on this macOS 27.3 / Xcode 27.2 host (its bundle holds "
+        "only run issues), so the GPU section comes from the `Game Performance` template's "
+        "`metal-gpu-intervals` joined to `metal-application-encoders-list`.\n"
+        "- `MTLCounterSampleBuffer` timestamps are unavailable for encoder boundaries on this M5 Pro "
+        "(`supportsCounterSampling:AtEncoderBoundary` is false, and `sampleCountersInBuffer` on a "
+        "compute encoder asserts), so per-encoder GPU timestamps come from the trace, not the API.\n"
+        "- CPU frames inside `victory.exe` are named through `tools/macos/symbolize-profile.sh`; frames "
+        "in the title's own image and in Rosetta's translated region stay `???`, so their samples show "
+        "as an unnamed share.\n"
+    )
+    with open(args.report, "w") as handle:
+        handle.write("\n".join(parts))
+    return args.report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dir", required=True)
+    parser.add_argument("--report", required=True)
+    parser.add_argument("--log", required=True)
+    parser.add_argument("--offset-start", type=int, default=0)
+    parser.add_argument("--offset-end", type=int, default=None)
+    parser.add_argument("--window-start", type=int, required=True)
+    parser.add_argument("--window-end", type=int, required=True)
+    parser.add_argument("--window-spec", default="")
+    parser.add_argument("--trace", default="")
+    parser.add_argument("--trace-on", default="1")
+    parser.add_argument("--sample", default="")
+    parser.add_argument("--commit", default="unknown")
+    parser.add_argument("--anchor", default="launch")
+    parser.add_argument("--exe", default="")
+    parser.add_argument("--repo", default=".")
+    args = parser.parse_args()
+    print(build(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

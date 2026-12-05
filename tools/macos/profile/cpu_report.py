@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+"""Turns a `sample <pid> <seconds>` report into per-function and per-thread time.
+
+    cpu_report.py <sample.txt> [--module victory.exe] [--json out.json]
+
+The call graph `sample` prints is a tree of stacks with a sample count per node,
+so a node's own time is its count minus its children's. Each node is placed in
+the image its address falls in (the report's "Binary Images" table), and nodes in
+`--module` become `<module>+0x<rva>`, the form `tools/macos/symbolize-profile.sh`
+names. The printer is `top()`; `waiting()` sums samples blocked in a wait trap so
+a report can show what the frame waits on without a debugger.
+"""
+
+import json
+import re
+import sys
+
+# A node line: a marker column, then the sample count, then the frame. The
+# frame is "name  (in image) + off  [0xADDR]" from the report, "???" when it
+# cannot be resolved, and ends in "[0xADDR]" for the address sampled. `sample`
+# widens the marker column by two characters per level (`    + `, `    +   `,
+# `    +     ! `), so the count's column gives the depth.
+NODE = re.compile(r"^(?P<prefix>[^0-9]*?)(?P<count>\d+)\s+(?P<frame>.*)$")
+ADDR = re.compile(r"\[0x(?P<addr>[0-9a-fA-F]+)\]")
+THREAD = re.compile(r"^\s*\d+\s+(?P<name>Thread_\S+.*)$")
+IMAGE = re.compile(r"^\s*(0x[0-9a-fA-F]+)\s*-\s*(0x[0-9a-fA-F]+)\s+\+?(\S+)(?:\s+\([^)]*\))?\s+<[^>]*>\s+(?P<path>\S+)\s*$")
+
+# Wait traps: samples here are a thread that is not running.
+WAITS = (
+    "__psynch_mutexwait", "__psynch_cvwait", "__ulock_wait", "__ulock_wait2",
+    "semaphore_wait_trap", "mach_msg2_trap", "swtch_pri", "ksem_wait",
+    "__semwait_signal", "psynch_cvwait", "kevent_id", "select$DARWIN_EXTSN",
+)
+
+
+def parse(text):
+    """{threads: [{name, total, own}], images: [...], frames: [{...}]}."""
+    images, threads = [], []
+    in_graph = in_images = False
+    thread = None
+    stack = []  # (depth, index into frames) of the open path
+    frames = []
+    for line in text.splitlines():
+        if line.startswith("Call graph:"):
+            in_graph = True
+            continue
+        if line.startswith("Binary Images:"):
+            in_graph, in_images = False, True
+            continue
+        if in_images:
+            found = IMAGE.match(line)
+            if found:
+                images.append({
+                    "start": int(found.group(1), 16),
+                    "end": int(found.group(2), 16),
+                    "image": found.group(3),
+                    "path": found.group("path"),
+                })
+            continue
+        if not in_graph or not line.strip():
+            continue
+        found = NODE.match(line)
+        if not found:
+            continue
+        name = found.group("frame").strip()
+        count = int(found.group("count"))
+        where = ADDR.search(name)
+        addr = int(where.group("addr"), 16) if where else None
+        named = THREAD.match(line)
+        if named:
+            thread = {"name": named.group("name"), "total": count, "id": len(threads)}
+            threads.append(thread)
+            stack = []
+            continue
+        if thread is None:
+            continue
+        # Two characters of marker column per level, after the four-space margin.
+        depth = max((len(found.group("prefix")) - 4) // 2, 1)
+        frames.append({
+            "thread": thread["id"],
+            "depth": depth,
+            "count": count,
+            "name": name,
+            "addr": addr,
+            "children": 0,
+        })
+        while stack and stack[-1][0] >= depth:
+            stack.pop()
+        if stack:
+            frames[stack[-1][1]]["children"] += count
+        stack.append((depth, len(frames) - 1))
+    return {"threads": threads, "images": images, "frames": frames}
+
+
+def module_of(images, module):
+    """The `(start, end)` of `module` among the images, by path or short name."""
+    for image in images:
+        name = image["image"].lstrip("+")
+        if name == module or image["path"].rstrip("/").endswith("/" + module) \
+                or image["path"].rstrip("/").endswith(module):
+            return image["start"], image["end"]
+    return None, None
+
+
+def image_at(images, addr):
+    """The image holding `addr`, by the report's own address ranges."""
+    for image in images:
+        if image["start"] <= addr < image["end"]:
+            return image
+    return None
+
+
+def own_samples(frame):
+    return max(frame["count"] - frame["children"], 0)
+
+
+def attribute(report, module="victory.exe"):
+    """Splits own samples into (module RVA, name) and everything else."""
+    start, end = module_of(report["images"], module)
+    own, waiting = {}, {}
+    for frame in report["frames"]:
+        mine = own_samples(frame)
+        if not mine:
+            continue
+        addr, symbol = frame["addr"], _symbol(frame["name"])
+        if start is not None and addr is not None and start <= addr < end:
+            key = (module, addr - start, symbol)
+        elif addr is not None:
+            image = image_at(report["images"], addr)
+            key = (f"<{image['image'].lstrip('+')}>" if image else "<translated>", None, symbol)
+        else:
+            key = ("<unknown>", None, symbol)
+        own[key] = own.get(key, 0) + mine
+        if any(w in frame["name"] for w in WAITS):
+            waiting[key] = waiting.get(key, 0) + mine
+    return own, waiting, start
+
+
+def _symbol(name):
+    """The report's frame text without the image/offset furniture."""
+    name = re.sub(r"\s+\(in [^)]*\)\s+.*$", "", name)
+    name = re.sub(r"\s+load address.*$", "", name)
+    return name.strip() or "???"
+
+
+def top(report, module="victory.exe", count=20):
+    own, waiting, base = attribute(report, module)
+    total = sum(thread["total"] for thread in report["threads"]) or 1
+    rows = sorted(own.items(), key=lambda kv: -kv[1])[:count]
+    return {
+        "base": base,
+        "total_samples": total,
+        "rows": [
+            {
+                "module": key[0],
+                "rva": key[1],
+                "name": key[2],
+                "own": samples,
+                "percent": 100.0 * samples / total,
+                "waiting": waiting.get(key, 0),
+                "marker": f"{key[0]}+0x{key[1]:x}" if key[1] is not None else "",
+            }
+            for key, samples in rows
+        ],
+    }
+
+
+def per_thread(report, count=20):
+    thread_own = {}
+    for frame in report["frames"]:
+        mine = own_samples(frame)
+        if not mine:
+            continue
+        thread_own[frame["thread"]] = thread_own.get(frame["thread"], 0) + mine
+    rows = []
+    for thread in report["threads"]:
+        rows.append({
+            "name": thread["name"],
+            "total": thread["total"],
+            "own": thread_own.get(thread["id"], 0),
+        })
+    rows.sort(key=lambda t: -t["own"])
+    return rows[:count]
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit(__doc__)
+    text = open(argv[1], errors="replace").read()
+    module = "victory.exe"
+    out = None
+    rest = argv[2:]
+    for index, arg in enumerate(rest):
+        if arg == "--module" and index + 1 < len(rest):
+            module = rest[index + 1]
+        if arg == "--json" and index + 1 < len(rest):
+            out = rest[index + 1]
+    report = parse(text)
+    result = {
+        "top": top(report, module),
+        "threads": per_thread(report),
+        "images": report["images"],
+    }
+    if out:
+        with open(out, "w") as handle:
+            json.dump(result, handle, indent=1)
+    for row in result["top"]["rows"]:
+        print(f"{row['percent']:6.2f}% {row['own']:6d} {row['marker']:34s} {row['name']}"
+              + (f"  [{row['waiting']} waiting]" if row["waiting"] else ""))
+    print("\nthreads")
+    for row in result["threads"]:
+        print(f"{row['own']:6d} own {row['total']:6d} all  {row['name']}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)
