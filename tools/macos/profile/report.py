@@ -14,6 +14,7 @@ the run could not measure on this Mac.
 import argparse
 import json
 import os
+import tempfile
 import re
 import subprocess
 import sys
@@ -136,25 +137,30 @@ def whole_log(path):
 
 
 def symbolize(rows, exe, repo, count=40):
-    """Names the module-relative addresses of `rows` in place."""
-    wanted = [row for row in rows if row["marker"]][:count]
+    """Names the module-relative addresses of `rows` in place.
+
+    `exe` is `victory.exe` of the build that ran, not the title: the samples this
+    names are the runtime's own code.
+    """
+    wanted = [row for row in rows if row["marker"] and row["rva"]][:count]
     if not wanted or not exe or not os.path.exists(exe):
         return
-    probe = os.path.join(os.path.dirname(exe) or ".", ".profile-symbolize.txt")
-    with open(probe, "w") as handle:
+    with tempfile.NamedTemporaryFile("w", suffix="-symbolize.txt", delete=False) as handle:
         handle.write("\n".join(row["marker"] for row in wanted) + "\n")
+        probe = handle.name
     script = os.path.join(repo, "tools", "macos", "symbolize-profile.sh")
     try:
         done = subprocess.run([script, probe, exe], text=True, capture_output=True, timeout=600)
     except (OSError, subprocess.SubprocessError):
         return
+    # `symbolize-profile.sh` appends its answer as "[0x<rva> = name (file:line)]".
     named = {}
     for line in done.stdout.splitlines():
-        found = re.search(r"\[(victory\.exe\+0x[0-9a-f]+) = (.*)\]", line)
+        found = re.search(r"victory\.exe\+0x([0-9a-fA-F]+)\s+\[0x[0-9a-fA-F]+ = (.*)\]", line)
         if found:
-            named[found.group(1).lower()] = found.group(2)
+            named[int(found.group(1), 16)] = found.group(2)
     for row in wanted:
-        row["symbol"] = named.get(row["marker"].lower(), "")
+        row["symbol"] = named.get(row["rva"] or 0, "")
 
 
 def table(headers, rows):
@@ -214,7 +220,7 @@ def cpu_section(args):
     modules = [image["image"].lstrip("+") for image in report["images"]]
     module = "victory.exe" if "victory.exe" in modules else (modules[0] if modules else "victory.exe")
     top = cpu_report.top(report, module, 20)
-    symbolize(top["rows"], args.exe, args.repo)
+    symbolize(top["rows"], args.victory_exe, args.repo)
     parts = [f"`sample` covered {top['total_samples']} samples across {len(report['threads'])} threads; "
              f"module `{module}`"
              + (" (named through `tools/macos/symbolize-profile.sh`)" if top["base"] is not None
@@ -329,8 +335,13 @@ def main():
     parser.add_argument("--commit", default="unknown")
     parser.add_argument("--anchor", default="launch")
     parser.add_argument("--exe", default="")
+    parser.add_argument("--victory-exe", default="")
     parser.add_argument("--repo", default=".")
     args = parser.parse_args()
+    if not args.victory_exe:
+        args.victory_exe = os.path.join(
+            args.repo, "target", "x86_64-pc-windows-gnullvm", "release", "victory.exe"
+        )
     print(build(args))
 
 
