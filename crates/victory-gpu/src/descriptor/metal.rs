@@ -1917,7 +1917,7 @@ pub(crate) fn wraps_arrived(at: u64, len: u64) {
     }
     let first_page = at >> 16;
     let last_page = at.saturating_add(len - 1) >> 16;
-    let woken: Vec<(usize, u32)> = {
+    let (pages, woken): (Vec<u64>, Vec<(usize, u32)>) = {
         let mut guard = MISSED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = guard.as_mut() else { return };
         let pages: Vec<u64> = if (last_page - first_page) < map.len() as u64 {
@@ -1929,13 +1929,13 @@ pub(crate) fn wraps_arrived(at: u64, len: u64) {
             return;
         }
         let mut out = Vec::new();
-        for p in pages {
+        for &p in &pages {
             if let Some(list) = map.remove(&p) {
                 MISSED_WAITS_COUNT.fetch_sub(list.len(), Ordering::Release);
                 out.extend(list);
             }
         }
-        out
+        (pages, out)
     };
     if woken.is_empty() {
         return;
