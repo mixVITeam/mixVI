@@ -1977,6 +1977,9 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         unmap_stats_frame(frame);
     }
     let Some(m) = super::metal() else { return };
+    if crate::waitstats::on() {
+        super::wait_stats_frame(frame);
+    }
     let done = m.completed();
     trace_reap(frame, "deferred ids", drain_deferred_ids);
     // The newest present whose work has all run.

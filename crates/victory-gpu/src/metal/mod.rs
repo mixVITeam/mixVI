@@ -78,6 +78,25 @@ static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
+/// The GPU's idle time between one command buffer's end and the next one's
+/// start, summed, and how many gaps that is (ns; the library adds them only
+/// when `VICTORY_METAL_WAIT_STATS` asks, and hands 0 otherwise).
+static GPU_GAP_NS: AtomicU64 = AtomicU64::new(0);
+static GPU_GAPS: AtomicU64 = AtomicU64::new(0);
+
+/// Once a frame, on the present thread: the GPU's idle time since the last
+/// call goes to the wait diagnostic (`crate::waitstats`).
+pub(crate) fn wait_stats_frame(frame: u64) {
+    static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    let (sum, gaps) = (GPU_GAP_NS.load(Ordering::Relaxed), GPU_GAPS.load(Ordering::Relaxed));
+    let (gap_ns, gaps) = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let since = (sum.saturating_sub(last.0), gaps.saturating_sub(last.1));
+        *last = (sum, gaps);
+        since
+    };
+    crate::waitstats::frame(frame, gap_ns, gaps);
+}
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
@@ -87,6 +106,8 @@ fn make() -> Result<Metal, String> {
         completion: COMPLETED.as_ptr() as u64,
         errors: ERRORS.as_ptr() as u64,
         gpu_ns: GPU_NS.as_ptr() as u64,
+        gap_ns: if crate::waitstats::on() { GPU_GAP_NS.as_ptr() as u64 } else { 0 },
+        gaps: if crate::waitstats::on() { GPU_GAPS.as_ptr() as u64 } else { 0 },
         max_buffer: 0,
         working_set: 0,
         unified: 0,

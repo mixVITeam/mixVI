@@ -202,6 +202,10 @@ mod switch;
 #[cfg(windows)]
 mod tdr;
 mod wait_probe;
+// mac: the title's waits on a fence value, the GPU's idle gap between command
+// buffers, and the CPU's present and flush waits (`VICTORY_METAL_WAIT_STATS`,
+// `notes/unmap-deferred.md`); plain std, so its tests run everywhere.
+mod waitstats;
 mod whole_changed;
 mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.

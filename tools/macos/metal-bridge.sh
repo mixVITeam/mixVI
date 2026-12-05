@@ -64,7 +64,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 23
+#define ABI 24
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -474,6 +474,14 @@ static _Atomic u64 *completion_word;
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
+// Nanoseconds the GPU sat idle between one command buffer's end and the next
+// one's start, summed, and how many gaps that is: counted only when the
+// caller hands the words (`VICTORY_METAL_WAIT_STATS`).
+static _Atomic u64 *gap_word;
+static _Atomic u64 *gap_count_word;
+// The end of the last command buffer the GPU finished, in its own clock
+// (`GPUEndTime`).
+static _Atomic u64 last_gpu_end;
 
 static u64 now_ns(void)
 {
@@ -1002,7 +1010,7 @@ static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, gap_ns, gaps, max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1040,6 +1048,9 @@ static NTSTATUS init(void *p)
         completion_word = (_Atomic u64 *)(uintptr_t)a->completion;
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
         gpu_word = (_Atomic u64 *)(uintptr_t)a->gpu_ns;
+        // 0: the caller does not ask for the gaps between command buffers.
+        gap_word = (_Atomic u64 *)(uintptr_t)a->gap_ns;
+        gap_count_word = (_Atomic u64 *)(uintptr_t)a->gaps;
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
@@ -4875,6 +4886,19 @@ static NTSTATUS submit(void *p)
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+            // The GPU sat idle from the end of the last command buffer this GPU
+            // finished to the start of this one (`VICTORY_METAL_WAIT_STATS`).
+            if (gap_word && done.status == MTLCommandBufferStatusCompleted
+                && done.GPUEndTime > done.GPUStartTime) {
+                u64 start = (u64)(done.GPUStartTime * 1e9), end = (u64)(done.GPUEndTime * 1e9);
+                u64 ran = atomic_load(&last_gpu_end);
+                // Over a second apart is a stalled run, not a gap in a frame.
+                if (ran && start > ran && start - ran < 1000000000ull) {
+                    atomic_fetch_add(gap_word, start - ran);
+                    atomic_fetch_add(gap_count_word, 1);
+                }
+                while (ran < end && !atomic_compare_exchange_weak(&last_gpu_end, &ran, end)) {}
+            }
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}

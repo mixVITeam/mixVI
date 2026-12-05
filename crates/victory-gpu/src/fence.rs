@@ -34,6 +34,10 @@ struct Fence {
     /// Titles also read it straight from memory, at the fence's GPU
     /// address.
     value: AtomicU64,
+    /// The newest value a queue was given to signal at submit, for the wait
+    /// diagnostic (`crate::waitstats`): a title's wait for an older value is
+    /// one that leaves the CPU free while the GPU runs.
+    submitted: AtomicU64,
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers),
     /// and since when.
@@ -56,6 +60,7 @@ pub(crate) extern "system" fn create(
     let fence = Box::new(Fence {
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
+        submitted: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
     });
@@ -86,6 +91,7 @@ extern "system" fn release(this: This) -> u32 {
 extern "system" fn completed(this: This) -> u64 {
     // A title polling for a value: held work that may run now does first.
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
+    crate::waitstats::note_poll();
     fence(this).value.load(Ordering::Acquire)
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
@@ -104,6 +110,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         if !event.is_null() {
             set_event(event as usize);
         }
+        crate::waitstats::note_fence_ready();
         return S_OK;
     }
     if event.is_null() {
@@ -112,6 +119,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
+    crate::waitstats::note_fence_registered(value, fence.submitted.load(Ordering::Relaxed));
     waiters.push((value, event as usize, std::time::Instant::now()));
     S_OK
 }
@@ -129,16 +137,28 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    fence.submitted.fetch_max(value, Ordering::Relaxed);
+    let timed = crate::waitstats::on();
     waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
             set_event(event);
             WAITED.0.fetch_add(1, Ordering::Relaxed);
             WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if timed {
+                crate::waitstats::note_fence_wait(since.elapsed());
+            }
         }
         !reached
     });
     S_OK
+}
+
+/// Tells `this` the newest value a queue was given to signal at submit
+/// (`crate::waitstats`: whether a title's wait is for the newest value, `N`,
+/// or an older one, `N-1`).
+pub(crate) fn note_submitted(this: This, value: u64) {
+    fence(this).submitted.fetch_max(value, Ordering::Relaxed);
 }
 
 /// Events the title waited on for a fence value, and their summed waits in

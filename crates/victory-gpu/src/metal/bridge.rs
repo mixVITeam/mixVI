@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 23;
+pub(crate) const ABI: u64 = 24;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -167,6 +167,11 @@ pub(crate) struct InitArgs {
     pub(crate) errors: u64,
     /// A PE word the library adds each command buffer's GPU time to (ns).
     pub(crate) gpu_ns: u64,
+    /// PE words the library adds the GPU's idle time between command buffers
+    /// to: the total (ns) and how many gaps. 0: not counted
+    /// (`VICTORY_METAL_WAIT_STATS`).
+    pub(crate) gap_ns: u64,
+    pub(crate) gaps: u64,
     pub(crate) max_buffer: u64,
     pub(crate) working_set: u64,
     pub(crate) unified: u64,

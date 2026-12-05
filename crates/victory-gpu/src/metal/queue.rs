@@ -300,8 +300,14 @@ pub(crate) fn present(
     }
     {
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let start = std::time::Instant::now();
+        let mut blocked = false;
         while *pending >= 2 {
+            blocked = true;
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+        }
+        if blocked {
+            crate::waitstats::note_present(start.elapsed());
         }
         *pending += 1;
     }
@@ -411,10 +417,12 @@ pub(crate) fn flush_submits() {
         SUBMIT_CV.notify_one();
     }
     let (lock, cv) = &*pair;
+    let start = std::time::Instant::now();
     let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
     while !*done {
         done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
     }
+    crate::waitstats::note_flush(start.elapsed());
 }
 
 /// Pays what every finished serial owes outside any queue lock; returns whether
@@ -621,6 +629,7 @@ fn pump(s: &mut State) {
     let cap = crate::hold::joined::cap();
     let can_join = |piece: &[(Arc<Segment>, bool)], _next: &Arc<Segment>| piece.len() < cap;
     let mut signal = |f: usize, value: u64| {
+        crate::fence::note_submitted(f as This, value);
         let pending_id = record_pending(Vec::new(), vec![(f, value)]);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
     };
@@ -760,6 +769,7 @@ fn upload_viewed() {
 pub(crate) fn signal(queue: This, fence: This, value: u64) {
     workers();
     complete();
+    crate::fence::note_submitted(fence, value);
     let mut s = state();
     if s.held.holds_work(queue as usize) {
         crate::fence::keep(fence);
