@@ -74,7 +74,7 @@ pub(crate) fn note_cut(address: u64, size: u64, left: u64, wait_va: u64) {
         counters.cut_pages.insert(wait_va >> 16);
     }
     counters.largest.push((address, size, left));
-    counters.largest.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    counters.largest.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
     counters.largest.truncate(4);
     if now >= WINDOWS.load(Ordering::Relaxed).saturating_mul(5).saturating_add(5) {
         flush(counters, now);
@@ -117,10 +117,12 @@ pub(crate) fn note_preskin_pool(base: u64, size: u64) {
 fn flush(counters: &mut Counters, now: u64) {
     let window = now / 5;
     WINDOWS.store(window, Ordering::Relaxed);
-    if counters.cuts == 0 && counters.woken_cut == 0 && counters.woken_other == 0 {
-        if counters.cuts_total == 0 {
-            return;
-        }
+    if counters.cuts == 0
+        && counters.woken_cut == 0
+        && counters.woken_other == 0
+        && counters.cuts_total == 0
+    {
+        return;
     }
     tracing::info!(
         window,
