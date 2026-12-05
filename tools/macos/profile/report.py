@@ -242,13 +242,12 @@ def gpu_section(args, window):
         headers += ["GPU ms/frame", "intervals/frame", "encoders/frame", "CPU encode ms/frame"]
     headers.append("shader (stage:hash)")
     parts.append(table(headers, rows))
-    if not thin:
-        by_channel = {}
-        for row in result["labels"]:
-            by_channel[row["channel"]] = by_channel.get(row["channel"], 0.0) + row["gpu_ms_per_frame"]
-        parts.append("\nBy channel, ms per frame: "
-                     + ", ".join(f"{name} {value:.1f}"
-                                 for name, value in sorted(by_channel.items(), key=lambda kv: -kv[1]))
+    if not thin and result.get("channels"):
+        total_ch = sum(row["gpu_ms"] for row in result["channels"]) or 1.0
+        parts.append("\nBy stage, ms per frame (counted per interval): "
+                     + ", ".join(f"{row['channel']} {row['gpu_ms_per_frame']:.2f} "
+                                 f"({100 * row['gpu_ms'] / total_ch:.0f}%)"
+                                 for row in result["channels"])
                      + ".")
     with open(os.path.join(args.dir, "gpu.json"), "w") as handle:
         json.dump({"summary": result, "identities": identities}, handle, indent=1)

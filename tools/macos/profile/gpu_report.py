@@ -44,8 +44,14 @@ def summarize(trace, out_dir, frames_hint=0, pid=""):
             # few objects but not the encoder list (`cb#<serial>`, `present`,
             # `MetalFX_Scale` come from the bridge, everything else from Apple).
             label_of[row["object-id"]] = row.get("label") or ""
+    channels = {}
     by_process = {}
     for row in gpu:
+        # Stage totals are counted per interval: one encoder can carry both
+        # vertex and fragment intervals, so summing per label mixes stages.
+        stage = channels.setdefault(row.get("channel-name") or "?", [0.0, 0])
+        stage[0] += _num(row.get("duration")) / 1e6
+        stage[1] += 1
         owner = owners.get(row.get("cmdbuffer-id") or "", "?") or "?"
         entry = by_process.setdefault(owner, {"intervals": 0, "gpu_ns": 0, "buffers": set()})
         entry["intervals"] += 1
@@ -147,6 +153,11 @@ def summarize(trace, out_dir, frames_hint=0, pid=""):
     ]
     processes.sort(key=lambda row: -row["gpu_ms"])
     return {
+        "channels": [
+            {"channel": key, "gpu_ms": value[0], "intervals": value[1],
+             "gpu_ms_per_frame": value[0] / per_frame}
+            for key, value in sorted(channels.items(), key=lambda kv: -kv[1][0])
+        ],
         "processes": processes,
         "traced_for_target": bool(mine),
         "frames": frame_count,
