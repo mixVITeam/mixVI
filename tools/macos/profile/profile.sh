@@ -198,7 +198,7 @@ for spec in $sorted; do
         --window-start "$window_start_epoch" --window-end "$window_end_epoch" \
         --trace "$wdir/game.trace" --trace-on "$trace_on" --sample "$wdir/game.sample.txt" \
         --commit "$commit" --anchor "$anchor" --window-spec "${start}s+${secs}s" \
-        --exe "${exe:-}" --repo "$repo" ||
+        --exe "${exe:-}" --pid "$game_pid" --repo "$repo" ||
         say "report.py failed for the ${start}s window; its data stays in $wdir"
     say "report: $report"
 done

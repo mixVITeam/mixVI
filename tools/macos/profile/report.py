@@ -175,11 +175,30 @@ def gpu_section(args, window):
     if args.trace_on != "1" or not os.path.isdir(args.trace):
         return "Instruments was not run for this window (`--no-trace`), so there is no GPU split.\n"
     hint = int(number(window, "frames_counted"))
-    result = gpu_report.summarize(args.trace, os.path.join(args.dir, "tables"), hint)
+    result = gpu_report.summarize(args.trace, os.path.join(args.dir, "tables"), hint, args.pid)
     identities = labels(window, args.log)
     window_seconds = max(args.window_end - args.window_start, 1)
     covered = result["buffer_seconds"]
     parts = []
+    if not result.get("traced_for_target", True):
+        # Instruments records GPU intervals for whatever process the driver
+        # instrumented. A title whose Metal API layer did not attach appears in
+        # the trace only as heap allocations, while the compositor's own
+        # command buffers show up in full — plausible totals for the wrong
+        # process. Say so instead of reporting them.
+        others = ", ".join(f"pid {row['pid']} ({row['intervals']} intervals, "
+                           f"{row['gpu_ms']:.0f} ms)" for row in result["processes"][:3]) or "none"
+        parts.append("**Instruments recorded no GPU work for the title.** The Metal API layer did "
+                     "not attach to this process (it is an x86_64 Wine process under Rosetta), so "
+                     "the trace holds only the game's heap allocations and the *compositor's* "
+                     "command buffers. What the trace does hold: " + others + ".\n")
+        parts.append("GPU time therefore comes from the game's own `gpu_ms` only — "
+                     "`MTLCommandBuffer.GPUStartTime/GPUEndTime`, summed per command buffer by the "
+                     "bridge. Per-pass and per-shader GPU attribution is not available on this host; "
+                     "the frame budget above is where the GPU's share is read.\n")
+        with open(os.path.join(args.dir, "gpu.json"), "w") as handle:
+            json.dump({"summary": result, "identities": identities}, handle, indent=1)
+        return "\n".join(parts) + "\n"
     parts.append(f"{result['encoders']} encoders and {result['intervals']} GPU intervals were "
                  f"recorded, over {covered:.1f} s of the window's {window_seconds} s.\n")
     if covered and covered < 0.5 * window_seconds:
@@ -376,10 +395,10 @@ def build(args):
         "- `Metal System Trace` records no data on this macOS 27.3 / Xcode 27.2 host (its bundle holds "
         "only run issues), so the GPU section comes from the `Game Performance` template's "
         "`metal-gpu-intervals`.\n"
-        "- The Metal API layer does not instrument the title (an x86_64 Wine process under Rosetta), "
-        "so `metal-application-encoders-list` is empty and with it the encoder labels, the "
-        "command-buffer labels and the frame assignment. GPU time is attributed to a *command buffer*, "
-        "never to a pass or a shader.\n"
+        "- The Metal API layer does not instrument the title (an x86_64 Wine process under Rosetta): "
+        "of its objects the trace holds only `IOGPUMetalHeap` allocations, no command buffers and no "
+        "encoders. Every GPU interval in a window's trace belongs to another process, so GPU time is "
+        "read from the game's own `gpu_ms` and never attributed to a pass or a shader.\n"
         "- `MTLCounterSampleBuffer` timestamps are unavailable for encoder boundaries on this M5 Pro "
         "(`supportsCounterSampling:AtEncoderBoundary` is false, and `sampleCountersInBuffer` on a "
         "compute encoder asserts), so per-encoder GPU timestamps cannot come from the API either.\n"
@@ -411,6 +430,7 @@ def main():
     parser.add_argument("--anchor", default="launch")
     parser.add_argument("--exe", default="")
     parser.add_argument("--victory-exe", default="")
+    parser.add_argument("--pid", default="")
     parser.add_argument("--repo", default=".")
     args = parser.parse_args()
     if not args.victory_exe:

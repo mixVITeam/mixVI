@@ -27,10 +27,31 @@ def _num(text):
         return 0
 
 
-def summarize(trace, out_dir, frames_hint=0):
+def summarize(trace, out_dir, frames_hint=0, pid=""):
     encoders = trace_tables.load(trace, out_dir, "metal-application-encoders-list")
     gpu = trace_tables.load(trace, out_dir, "metal-gpu-intervals")
     assignments = trace_tables.load(trace, out_dir, "metal-command-buffer-frame-assignment")
+    # Which process an interval belongs to comes from the object labels: every
+    # Metal object Instruments saw carries its owner's pid, and a GPU interval
+    # names its command buffer. Without this, a trace of a game whose Metal API
+    # layer never attached reports the *compositor's* GPU work as the game's —
+    # plausible-looking totals, entirely the wrong process.
+    owners = {}
+    for row in trace_tables.load(trace, out_dir, "metal-object-label"):
+        if row.get("object-id"):
+            owners[row["object-id"]] = row.get("pid") or ""
+    by_process = {}
+    for row in gpu:
+        owner = owners.get(row.get("cmdbuffer-id") or "", "?") or "?"
+        entry = by_process.setdefault(owner, {"intervals": 0, "gpu_ns": 0, "buffers": set()})
+        entry["intervals"] += 1
+        entry["gpu_ns"] += _num(row.get("duration"))
+        entry["buffers"].add(row.get("cmdbuffer-id"))
+    mine = by_process.get(pid) if pid else None
+    if pid and mine is None:
+        # Nothing of this process was traced: keep its tables out of the report
+        # rather than attributing another process's work to the game.
+        gpu = []
     by_encoder = {row["encoder-id"]: row for row in encoders if row.get("encoder-id")}
     presents = sum(1 for row in assignments if row.get("has-present") not in ("", "0"))
     frames = {row.get("frame-number") for row in encoders if row.get("frame-number") not in ("", None, "0")}
@@ -102,7 +123,20 @@ def summarize(trace, out_dir, frames_hint=0):
         for key, entry in buffers.items()
     ]
     buffer_rows.sort(key=lambda row: -row["gpu_ms"])
+    processes = [
+        {
+            "pid": key,
+            "intervals": entry["intervals"],
+            "buffers": len(entry["buffers"]),
+            "gpu_ms": entry["gpu_ns"] / 1e6,
+            "is_target": bool(pid) and key == pid,
+        }
+        for key, entry in by_process.items()
+    ]
+    processes.sort(key=lambda row: -row["gpu_ms"])
     return {
+        "processes": processes,
+        "traced_for_target": bool(mine),
         "frames": frame_count,
         "frames_from_trace": presents or len(frames),
         "presents": presents,
