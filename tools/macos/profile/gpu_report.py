@@ -36,10 +36,14 @@ def summarize(trace, out_dir, frames_hint=0, pid=""):
     # names its command buffer. Without this, a trace of a game whose Metal API
     # layer never attached reports the *compositor's* GPU work as the game's —
     # plausible-looking totals, entirely the wrong process.
-    owners = {}
+    owners, label_of = {}, {}
     for row in trace_tables.load(trace, out_dir, "metal-object-label"):
         if row.get("object-id"):
             owners[row["object-id"]] = row.get("pid") or ""
+            # The same table is the only label source when the API layer caught a
+            # few objects but not the encoder list (`cb#<serial>`, `present`,
+            # `MetalFX_Scale` come from the bridge, everything else from Apple).
+            label_of[row["object-id"]] = row.get("label") or ""
     by_process = {}
     for row in gpu:
         owner = owners.get(row.get("cmdbuffer-id") or "", "?") or "?"
@@ -48,10 +52,12 @@ def summarize(trace, out_dir, frames_hint=0, pid=""):
         entry["gpu_ns"] += _num(row.get("duration"))
         entry["buffers"].add(row.get("cmdbuffer-id"))
     mine = by_process.get(pid) if pid else None
-    if pid and mine is None:
-        # Nothing of this process was traced: keep its tables out of the report
-        # rather than attributing another process's work to the game.
-        gpu = []
+    if pid:
+        # Keep only this process's intervals: a trace of a Wine title also holds
+        # the compositor's work, and mixing the two would report another
+        # process's passes as the game's.
+        gpu = [row for row in gpu
+               if owners.get(row.get("cmdbuffer-id") or "", "") == pid]
     by_encoder = {row["encoder-id"]: row for row in encoders if row.get("encoder-id")}
     presents = sum(1 for row in assignments if row.get("has-present") not in ("", "0"))
     frames = {row.get("frame-number") for row in encoders if row.get("frame-number") not in ("", None, "0")}
@@ -65,7 +71,11 @@ def summarize(trace, out_dir, frames_hint=0, pid=""):
     for row in gpu:
         encoder = by_encoder.get(row.get("encoder-id"))
         if encoder is None:
-            label, buffer_label, frame = "?unjoined", "?", _num(row.get("frame-number"))
+            named = (label_of.get(row.get("encoder-id") or "")
+                     or label_of.get(row.get("cmdbuffer-id") or ""))
+            label = named or "?unjoined"
+            buffer_label = label_of.get(row.get("cmdbuffer-id") or "") or "?"
+            frame = _num(row.get("frame-number"))
         else:
             label = encoder.get("encoder-label") or "(unlabelled)"
             buffer_label = encoder.get("cmdbuffer-label") or "?"
@@ -104,6 +114,7 @@ def summarize(trace, out_dir, frames_hint=0, pid=""):
             "gpu_ms_total": entry["gpu_ns"] / 1e6,
             "gpu_ms_per_frame": entry["gpu_ns"] / 1e6 / per_frame,
             "encode_ms_per_frame": entry["encode_ns"] / 1e6 / per_frame,
+            "intervals": entry["intervals"],
             "intervals_per_frame": entry["intervals"] / per_frame,
             "encoders_per_frame": entry["encoders"] / per_frame,
             "buffers": len(entry["buffers"]),

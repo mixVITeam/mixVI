@@ -214,54 +214,38 @@ def gpu_section(args, window):
     if result["presents"] == 0:
         parts.append("Instruments assigned no frame numbers to this run's command buffers.\n")
     if result["encoders"] == 0:
-        # No encoder rows at all means the Metal API layer never attached to the
-        # title: it is an x86_64 Wine process under Rosetta, and Instruments
-        # instruments Metal above that layer, so `setLabel` never reaches the
-        # trace. Per *pass* attribution is therefore unavailable, while the GPU
-        # driver's own intervals still name each command buffer.
-        parts.append("**No per-pass split: the Metal API layer does not attach to a Wine/Rosetta "
-                     "process.** `metal-application-encoders-list` came back empty, so the encoder "
-                     "labels the bridge sets under `VICTORY_METAL_PROFILE_LABELS=1` never reach the "
-                     "trace (the only labels in it are the compositor's). The GPU driver's intervals "
-                     "still carry a command-buffer id, so the table below is per command buffer.\n")
-        buffers = result.get("buffers", [])
-        if buffers:
-            parts.append(f"{result['buffer_count']} command buffers did GPU work, "
-                         f"{result['buffer_ms_total']:.0f} ms of GPU time in total over the "
-                         f"{result['buffer_seconds']:.1f} s the GPU table covers, largest "
-                         f"{result['buffer_ms_largest']:.2f} ms. The top {len(buffers)}:\n")
-            parts.append(table(
-                ["command buffer", "at s", "GPU ms", "intervals", "encoders"],
-                [[f"`{row['id']}`", f"{row['seconds']:.2f}", f"{row['gpu_ms']:.2f}",
-                  row["intervals"], row["encoders"]] for row in buffers],
-            ))
-            with open(os.path.join(args.dir, "gpu.json"), "w") as handle:
-                json.dump({"summary": result, "identities": identities}, handle, indent=1)
-            return "\n".join(parts) + "\n"
+        parts.append("**No per-pass split.** `metal-application-encoders-list` is empty for this "
+                     "process: the API layer caught a few of the title's objects but not its "
+                     "encoders, so no compute or render encoder carries a label. What the trace "
+                     "does name comes from `metal-object-label` — the bridge's command-buffer "
+                     "serials (`cb#<serial>`) and its present/upscale encoders. The table is "
+                     "therefore per command buffer, not per pass.\n")
+    thin = bool(covered) and covered < 0.5 * window_seconds
     rows = []
     for row in result["labels"][:20]:
         stages = identities.get(row["label"][1:], []) if row["label"][:1] in "cr" else []
         shader = ", ".join(f"{stage}:{hash}" for stage, hash in stages) or "-"
-        rows.append([
-            f"`{row['label']}`",
-            row["channel"],
-            f"{row['gpu_ms_per_frame']:.2f}",
-            f"{row['gpu_ms_total']:.1f}",
-            f"{row['intervals_per_frame']:.1f}",
-            f"{row['encoders_per_frame']:.1f}",
-            f"{row['encode_ms_per_frame']:.2f}",
-            shader,
-        ])
-    parts.append(table(
-        ["label", "channel", "GPU ms/frame", "GPU ms total", "intervals/frame",
-         "encoders/frame", "CPU encode ms/frame", "shader (stage:hash)"],
-        rows,
-    ))
-    by_channel = {}
-    for row in result["labels"]:
-        by_channel[row["channel"]] = by_channel.get(row["channel"], 0.0) + row["gpu_ms_per_frame"]
-    parts.append("\nBy channel, ms per frame: "
-                 + ", ".join(f"{name} {value:.1f}" for name, value in sorted(by_channel.items(), key=lambda kv: -kv[1])) + ".")
+        row_out = [f"`{row['label']}`", row["channel"], f"{row['gpu_ms_total']:.2f}",
+                   row["intervals"] if "intervals" in row else ""]
+        if not thin:
+            row_out += [f"{row['gpu_ms_per_frame']:.2f}", f"{row['intervals_per_frame']:.1f}",
+                        f"{row['encoders_per_frame']:.1f}",
+                        f"{row['encode_ms_per_frame']:.2f}"]
+        row_out.append(shader)
+        rows.append(row_out)
+    headers = ["label", "channel", "GPU ms total", "intervals"]
+    if not thin:
+        headers += ["GPU ms/frame", "intervals/frame", "encoders/frame", "CPU encode ms/frame"]
+    headers.append("shader (stage:hash)")
+    parts.append(table(headers, rows))
+    if not thin:
+        by_channel = {}
+        for row in result["labels"]:
+            by_channel[row["channel"]] = by_channel.get(row["channel"], 0.0) + row["gpu_ms_per_frame"]
+        parts.append("\nBy channel, ms per frame: "
+                     + ", ".join(f"{name} {value:.1f}"
+                                 for name, value in sorted(by_channel.items(), key=lambda kv: -kv[1]))
+                     + ".")
     with open(os.path.join(args.dir, "gpu.json"), "w") as handle:
         json.dump({"summary": result, "identities": identities}, handle, indent=1)
     return "\n".join(parts) + "\n"
