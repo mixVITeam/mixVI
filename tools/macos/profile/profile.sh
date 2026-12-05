@@ -79,6 +79,7 @@ say "windows: $(printf '%s ' $sorted); reports under $out_root/profile-$id"
 
 launcher=""
 game_pid=""
+before=$(/usr/bin/pgrep -f -- "victory.exe" 2>/dev/null | tr '\n' ' ')
 if [ -z "$attach" ]; then
     say "starting the game"
     : > "$log"
@@ -104,13 +105,17 @@ fi
 find_game() {
     # The Wine process that runs the title: `victory.exe run --execute <image>`.
     # Matching the loader's own name keeps shells and other runs' launchers out
-    # (`pgrep` sees any command line holding the image's path).
+    # (`pgrep` sees any command line holding the image's path). Only processes
+    # that were not running before this launch count: another worker's game is
+    # the same image under the same loader, and profiling it would be silent
+    # and wrong.
     local base first pid
     base=$(basename "${exe:-}")
     for pid in $(/usr/bin/pgrep -f -- "victory.exe" 2>/dev/null); do
         case "$pid" in
             "$$"|"$launcher") continue ;;
         esac
+        case " $before " in *" $pid "*) continue ;; esac
         first=$(ps -p "$pid" -o command= 2>/dev/null | awk '{print $1}')
         case "$first" in *victory.exe) ;; *) continue ;; esac
         ps -p "$pid" -o command= 2>/dev/null | grep -q -- "$base" || continue
@@ -194,7 +199,8 @@ for spec in $sorted; do
         --window-start "$window_start_epoch" --window-end "$window_end_epoch" \
         --trace "$wdir/game.trace" --trace-on "$trace_on" --sample "$wdir/game.sample.txt" \
         --commit "$commit" --anchor "$anchor" --window-spec "${start}s+${secs}s" \
-        --exe "${exe:-}" --repo "$repo"
+        --exe "${exe:-}" --repo "$repo" ||
+        say "report.py failed for the ${start}s window; its data stays in $wdir"
     say "report: $report"
 done
 
