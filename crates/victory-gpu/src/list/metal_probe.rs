@@ -1602,6 +1602,7 @@ impl Recording {
         let Some(binding) = used.iter().find(|binding| binding.kind == ResourceType::Uav
             && binding.slot == 0 && binding.table_offset_dwords == 200) else { return };
         let Some((base, Some(size))) = self.compute_buffer_binding(binding) else { return };
+        crate::metal::cut_views::note_preskin_pool(base, size);
         let bytes = 32 + 12 * u64::from(words[2]);
         let offset = u64::from(output_offset);
         if offset + bytes > size {
