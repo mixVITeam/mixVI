@@ -979,6 +979,10 @@ struct Used {
     /// kept most recent run first, so a lower place is a more recent run.
     before: HashMap<String, usize>,
     now: HashSet<String>,
+    /// `now` in the order of first use (mac): the order the list keeps this
+    /// run's keys in, which `VICTORY_PIPELINE_FIRST_USE_ORDER` makes the
+    /// next run's early starts in (it was whatever order the set had).
+    order: Vec<String>,
 }
 
 impl Used {
@@ -992,7 +996,18 @@ impl Used {
         Used {
             before,
             now: HashSet::new(),
+            order: Vec::new(),
         }
+    }
+
+    /// `key` was drawn or dispatched with in this run; whether for the
+    /// first time.
+    fn note(&mut self, key: &str) -> bool {
+        let first = self.now.insert(key.to_owned());
+        if first {
+            self.order.push(key.to_owned());
+        }
+        first
     }
 
     /// The list to keep: this run's keys, then earlier runs' others, most
@@ -1005,8 +1020,16 @@ impl Used {
             .collect();
         earlier.sort_unstable_by_key(|&(_, &place)| place);
         let earlier = earlier.into_iter().map(|(k, _)| k);
-        self.now
+        // This run's in the order of first use (mac); any that `note` did
+        // not take (none outside the tests) after them.
+        let unordered: Vec<&String> = if self.order.len() == self.now.len() {
+            Vec::new()
+        } else {
+            self.now.iter().filter(|k| !self.order.contains(k)).collect()
+        };
+        self.order
             .iter()
+            .chain(unordered)
             .chain(earlier)
             .take(EARLY_MAX)
             .cloned()
@@ -1051,13 +1074,15 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|u| u.before.contains_key(key))
 }
 
+/// Where the title pipeline with `key` is in the early list as loaded (most
+/// recent run first, each run's in its order of first use), if it is there.
+pub(crate) fn early_place(key: &str) -> Option<usize> {
+    used().as_ref().and_then(|u| u.before.get(key).copied())
+}
+
 /// The title pipeline with `key` was drawn or dispatched with.
 pub(crate) fn note_used(key: &str) {
-    if used()
-        .get_or_insert_with(Used::default)
-        .now
-        .insert(key.to_owned())
-    {
+    if used().get_or_insert_with(Used::default).note(key) {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
 }
@@ -1098,6 +1123,7 @@ mod tests {
         let used = Used {
             before,
             now: keys(EARLY_MAX - 10..EARLY_MAX + 10),
+            order: Vec::new(),
         };
         let list = used.list();
         assert_eq!(list.len(), EARLY_MAX);
@@ -1129,6 +1155,24 @@ mod tests {
         let again = Used::read(&list.join("\n"));
         assert!(used.now.iter().all(|k| again.before[k] < used.now.len()));
         assert!(again.before[&key(0)] < again.before[&key(1)]);
+    }
+
+    /// This run's keys are listed in the order they were first drawn with
+    /// (mac), and read back that is each key's place.
+    #[test]
+    fn the_early_list_keeps_the_order_of_first_use() {
+        let key = |i: usize| format!("{i:032x}");
+        let mut used = Used::read(&[key(1), key(2), key(3)].join("\n"));
+        for i in [9, 3, 7, 9, 3, 8] {
+            used.note(&key(i));
+        }
+        assert!(!used.note(&key(7)), "not the first time");
+        let list = used.list();
+        assert_eq!(list, [9, 3, 7, 8, 1, 2].map(key));
+        let again = Used::read(&list.join("\n"));
+        assert_eq!(again.before[&key(9)], 0);
+        assert_eq!(again.before[&key(8)], 3);
+        assert_eq!(again.before[&key(2)], 5);
     }
 
     /// The pre-build's list holds only for the library bytes it was

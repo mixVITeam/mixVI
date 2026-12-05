@@ -22,6 +22,7 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 mod barriers;
 mod atomics;
+mod ballot;
 mod buffer;
 mod bvh;
 mod code_table;
@@ -147,6 +148,9 @@ pub(crate) struct Lowered {
     /// Written quad reads and quad swaps (`quad_swap`).
     #[cfg(test)]
     pub quad_calls: [usize; 2],
+    /// Written block indices of `dx.op.waveActiveBallot` calls.
+    #[cfg(test)]
+    pub wave_ballot_blocks: Vec<usize>,
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
@@ -520,6 +524,11 @@ struct Lower<'a> {
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: Map<Value, (V, V)>,
+    /// Single-half host-wave ballots for `EXEC` masks in `self.halves` (used
+    /// by intra-half cross-lane ops `dpp`, `ds_swizzle_b32`, `ds_bpermute_b32`
+    /// so ballots run in `EXEC`'s defining block, never inside a structurised
+    /// branch).
+    half_ballots: Map<Value, V>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
@@ -1157,6 +1166,7 @@ impl<'a> Lower<'a> {
             },
             mask_ok: false,
             ballots: Map::default(),
+            half_ballots: Map::default(),
             balloting: Set::default(),
             def_block: p
                 .blocks
@@ -2010,6 +2020,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             quad_calls: ["dx.op.quadReadLaneAt.i32", "dx.op.quadOp.i32"]
                 .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            wave_ballot_blocks: self.s.m.written_call_blocks("dx.op.waveActiveBallot"),
             #[cfg(test)]
             typed_buffer_calls: TypedBufferCalls {
                 loads: [
@@ -3454,22 +3466,6 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The bit of lane `lane` in the mask `lo`, `hi`.
-    fn lane_bit_of(&mut self, at: usize, lane: V, lo: V, hi: V) -> V {
-        let (k31, k32, one, z) = (
-            self.s.m.i32(31),
-            self.s.m.i32(32),
-            self.s.m.i32(1),
-            self.s.m.i32(0),
-        );
-        let low = self.s.m.cmp(at, pred::IULT, lane, k32);
-        let word = self.s.m.select(at, low, lo, hi);
-        let sh = self.s.m.bin(at, Bin::And, lane, k31);
-        let t = self.s.m.bin(at, Bin::LShr, word, sh);
-        let t = self.s.m.bin(at, Bin::And, t, one);
-        self.s.m.cmp(at, pred::NE, t, z)
-    }
-
     /// The bit position of byte LDS address `a` + `offset` in its dword.
     fn lds_shift(&mut self, a: V, offset: u32) -> V {
         let c = self.cur;
@@ -3873,21 +3869,6 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// `inst`'s `EXEC` as both dwords of a ballot taken in the block that
-    /// writes it (see [`MaskData`]), where every lane of the wave still runs.
-    /// A ballot inside a structurised branch is not exact under D3DMetal: it
-    /// counts lanes that never entered the branch, even of a condition that
-    /// only they fail (the compiler folds the branch condition to `true`
-    /// inside it).
-    fn exec_ballot(&mut self, inst: &Inst) -> Option<(V, V)> {
-        let lo = self.mask_dword(inst.read(Reg::S(EXEC))?).ok()?;
-        let hi = match inst.read(Reg::S(EXEC + 1)) {
-            Some(h) => self.mask_dword(h).ok()?,
-            None => self.s.m.i32(0),
-        };
-        Some((lo, hi))
-    }
-
     /// Whether `src` is active under `inst`'s `EXEC` mask: the bit of the
     /// mask's ballot where it is written, else (`guard` for straight-line
     /// narrowing, plus the host wave's live lanes for branch-structurised
@@ -3910,12 +3891,15 @@ impl<'a> Lower<'a> {
             let picked = self.quad_pick(active_i32, src, pattern);
             return Some(self.s.m.cmp(c, pred::NE, picked, zero));
         }
-        if !mesh_quad
-            && self.console_lanes
-            && !self.halves
-            && let Some((lo, hi)) = self.exec_ballot(inst)
-        {
-            return Some(self.lane_bit_of(c, src, lo, hi));
+        if !mesh_quad && self.console_lanes {
+            let exec = if self.halves {
+                self.exec_half_ballot(inst)
+            } else {
+                self.exec_ballot(inst)
+            };
+            if let Some((lo, hi)) = exec {
+                return Some(self.lane_bit_of(c, src, lo, hi));
+            }
         }
         let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
         let i32t = self.s.t.i32;
@@ -4065,8 +4049,12 @@ impl<'a> Lower<'a> {
                 within_half
             };
             let r = self.read_lane(x, lane);
-            let exec = if self.console_lanes && !self.halves {
-                self.exec_ballot(inst)
+            let exec = if self.console_lanes {
+                if self.halves {
+                    self.exec_half_ballot(inst)
+                } else {
+                    self.exec_ballot(inst)
+                }
             } else {
                 None
             };

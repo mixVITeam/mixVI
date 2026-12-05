@@ -125,7 +125,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
     let start = (input.p, input.st, input.io, input.res);
-    open(native, start, options.halves_whole_wave, options.pppc_scalar_origins, |(p, st, io, res), local| {
+    open(native, start, options.halves_whole_wave, !options.no_scalar_origins, |(p, st, io, res), local| {
         let form = EmitInput {
             c: input.c,
             native,

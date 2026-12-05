@@ -236,7 +236,7 @@ pub(super) fn translated(
     let start = (&p, &st, &io, &res);
     if mac.walk
         && host_wave32
-        && let Some(exact) = walk::open(&native, start, mac.whole_wave, false, lower)
+        && let Some(exact) = walk::open(&native, start, mac.whole_wave, true, lower)
     {
         return Ok(exact);
     }
@@ -414,6 +414,140 @@ fn what_is_not_exact_stays_as_it_was() {
         }
         let dxil = |mac| halves(&words, true, mac).expect("half-local").dxil;
         assert_eq!(dxil(walking()), dxil(exchange()), "{what}");
+    }
+}
+
+/// An `if` whose body clobbers `s10` (with a wave64 ballot count) and restores
+/// `s10` before the join from a VGPR spill (`v_writelane_b32`/`v_readlane_b32`),
+/// matching the tiled sun-shadow PPPC shaders (`20b78ee1`, `ce79e9eb`,
+/// `f133e35e`, `fa0bd10a`). `s10` is read after the join, creating a scalar phi
+/// that only `scalar_origins` recognizes as unchanged.
+fn in_an_if_with_spilled_sgpr() -> Vec<u32> {
+    let mut w = start();
+    w.extend([
+        sop1(10, 0x03, 128 + 7), // s_mov_b32 s10, 7
+        0xD761_0005,
+        0x0001_000A,             // v_writelane_b32 v5, s10, 0
+        SAVE,
+        INSIDE,
+        execz(5),                // skips 5 dwords: ABOVE_40(1) + COUNT_S10(1) + V1(1) + READLANE(2)
+        ABOVE_40,
+        sop1(10, 16, VCC),       // s_bcnt1_i32_b64 s10, vcc
+        vop1(1, 1, 10),          // v_mov_b32 v1, s10
+        0xD760_000A,
+        0x0001_0105,             // v_readlane_b32 s10, v5, 0
+        RESTORE,
+        0x4A02_020A,             // v_add_nc_u32 v1, s10, v1
+    ]);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// The same pattern with an SGPR copy (`s_mov_b32 s11, s10` / `s_mov_b32 s10, s11`)
+/// instead of a VGPR spill.
+fn in_an_if_with_copied_sgpr() -> Vec<u32> {
+    let mut w = start();
+    w.extend([
+        sop1(10, 0x03, 128 + 7), // s_mov_b32 s10, 7
+        sop1(11, 0x03, 10),      // s_mov_b32 s11, s10
+        SAVE,
+        INSIDE,
+        execz(4),                // skips 4 dwords: ABOVE_40(1) + COUNT_S10(1) + V1(1) + RESTORE_S10(1)
+        ABOVE_40,
+        sop1(10, 16, VCC),       // s_bcnt1_i32_b64 s10, vcc
+        vop1(1, 1, 10),          // v_mov_b32 v1, s10
+        sop1(10, 0x03, 11),      // s_mov_b32 s10, s11
+        RESTORE,
+        0x4A02_020A,             // v_add_nc_u32 v1, s10, v1
+    ]);
+    w.extend(store(1, 0));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// An `if` that restores a spilled or copied SGPR before the join is opened by
+/// default (`scalar_origins`) so the wave64 ballot inside it translates strict
+/// (exact cross-half exchange, not half-local). With `scalar_origins` off, it
+/// fails strict lowering and falls back to half-local.
+#[test]
+fn an_if_with_restored_sgpr_is_walked_strict_by_default() {
+    for (what, words, expected_inst) in [
+        (
+            "spilled SGPR (v_writelane/v_readlane)",
+            in_an_if_with_spilled_sgpr(),
+            "v_readlane_b32 s10, v5, 0",
+        ),
+        (
+            "copied SGPR (s_mov_b32)",
+            in_an_if_with_copied_sgpr(),
+            "s_mov_b32 s10, s11",
+        ),
+    ] {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let disasm: Vec<String> = gfx10::decode(&code)
+            .expect("decodes")
+            .iter()
+            .map(|i| i.text(true))
+            .collect();
+        assert!(
+            disasm.iter().any(|t| t == expected_inst),
+            "{what}: missing {expected_inst:?} in {disasm:?}"
+        );
+        assert!(
+            disasm.iter().any(|t| t == "v_add_nc_u32 v1, s10, v1"),
+            "{what}: missing post-join s10 use in {disasm:?}"
+        );
+
+        let native = native(&words, 64, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lower_with = |(p, st, io, res): walk::Stages<'_>, reads: bool| {
+            lower::lower(&lower::Parts {
+                native: &native,
+                p,
+                st,
+                io,
+                res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+                view_marks: false,
+                atomic_locks: false,
+                atomic_lock_rounds: false,
+                atomic_umax: false,
+                bias_as_gradients: false,
+                narrow_waves: false,
+                halves_local: HalvesLocal { reads, lds: false },
+                mac: walking(),
+                host_wave32: true,
+            })
+        };
+        let start = (&p, &st, &io, &res);
+
+        // Escape hatch (`scalar_origins = false`): skip stays closed, strict fails.
+        assert!(
+            walk::open(&native, start, false, false, lower_with).is_none(),
+            "{what}: should not open without scalar_origins"
+        );
+        let err = lower_with(start, false)
+            .err()
+            .unwrap_or_else(|| panic!("{what}: strict without scalar_origins should fail"));
+        assert!(err.to_string().contains(REFUSAL), "{what}: {err}");
+
+        // Default (`Options::default()`): skip opens and lowers strict (exact exchange).
+        let default_on = !super::Options::default().no_scalar_origins;
+        let exact = walk::open(&native, start, false, default_on, lower_with)
+            .unwrap_or_else(|| panic!("{what}: default Options must open restored-SGPR skip strictly"));
+        assert_eq!((exact.wave_size, exact.exchanges), (Some(32), 1), "{what}");
+        assert!(!exact.port_exchange, "{what}");
+        // With half-local reads enabled, walk still chooses the exact form.
+        let half_local_fallback = lower_with(start, true).expect("half-local");
+        assert_eq!(half_local_fallback.exchanges, 0, "{what}");
+        assert_ne!(half_local_fallback.dxil, exact.dxil, "{what}");
     }
 }
 

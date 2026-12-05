@@ -1689,6 +1689,27 @@ fn alias_physical_rule(value: Option<&str>) -> (AliasPhysical, bool) {
     }
 }
 
+/// Whether `victory_shader::emit::walk` and `lockstep` follow scalar copies,
+/// trivial phis and restored SGPR spills when checking whether an EXEC skip
+/// can be opened (`!Options::no_scalar_origins`). On by default for every
+/// wave64 compute shader; `VICTORY_METAL_PPPC_SCALAR_ORIGINS=0` disables it
+/// as an escape hatch.
+pub(crate) fn scalar_origins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(
+            std::env::var("VICTORY_METAL_PPPC_SCALAR_ORIGINS").ok().as_deref(),
+            true,
+        );
+        if !on {
+            tracing::info!(
+                "VICTORY_METAL_PPPC_SCALAR_ORIGINS=0: scalar-origin skip opening disabled"
+            );
+        }
+        on
+    })
+}
+
 /// A switch's state: `0` off, `1` on, anything else (and unset) `default`.
 fn setting(value: Option<&str>, default: bool) -> bool {
     match value {
@@ -2212,5 +2233,12 @@ pub(crate) mod tests {
         three.update(b"atomic lock helpers");
         three.update(b"atomic lock keys");
         assert_eq!(of(&build, 7), *three.finalize().as_bytes());
+    }
+
+    #[test]
+    fn scalar_origins_defaults_on_with_zero_escape_hatch() {
+        assert!(setting(None, true));
+        assert!(setting(Some("1"), true));
+        assert!(!setting(Some("0"), true));
     }
 }

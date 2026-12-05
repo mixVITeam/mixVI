@@ -293,6 +293,8 @@ mod f16_host_tests;
 #[cfg(test)]
 mod quad_swap_tests;
 #[cfg(test)]
+mod halves_ballot_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
@@ -1035,8 +1037,10 @@ pub struct Options {
     pub phone_emissive_probe: PhoneEmissiveProbe,
     /// Keep empty PPPC waves present for the depth-range exchange on Metal.
     pub pppc_wave64: bool,
-    /// Resolve scalar copies and restored SGPRs when opening PPPC EXEC skips.
-    pub pppc_scalar_origins: bool,
+    /// Disable resolving scalar copies, trivial phis and restored SGPR spills
+    /// when opening EXEC skips in `emit::walk` / `emit::lockstep` (escape hatch;
+    /// off by default so scalar origins are always resolved).
+    pub no_scalar_origins: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]

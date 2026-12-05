@@ -379,6 +379,13 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
         if crate::metal::on() {
             if let (Some(twin), Some(step)) = (heap.metal_made(), increment(heap.desc.kind)) {
                 let step = u64::from(step);
+                let sync_fast = crate::descriptor::metal::sync_fast_on();
+                let region_at = |at: usize| -> (usize, bool) {
+                    if sync_fast && let Some(wend) = crate::metal::memory::wrapped_run_end(at) {
+                        return (wend, true);
+                    }
+                    crate::host::source_region(at)
+                };
                 let told = reports::told(start, heap.desc.count);
                 if told == reports::Told::Use {
                     let reported = reports::take(start);
@@ -393,7 +400,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             while cur < end {
                                 let at = start + u64::from(cur) * step;
                                 if at >= reg_end {
-                                    let (rend, ok) = crate::host::source_region(at as usize);
+                                    let (rend, ok) = region_at(at as usize);
                                     reg_end = rend as u64;
                                     reg_ok = ok;
                                 }
@@ -407,7 +414,11 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                                 cur = next;
                             }
                         }
-                        if slots_n >= 4096 && ranges.len() >= 4 {
+                        if sync_fast {
+                            if !ranges.is_empty() {
+                                twin.sync_ranges_parallel(&ranges, slots_n, start, step);
+                            }
+                        } else if slots_n >= 4096 && ranges.len() >= 4 {
                             use rayon::prelude::*;
                             let workers = rayon::current_num_threads().clamp(1, 6);
                             let chunk = ranges.len().div_ceil(workers);
@@ -425,12 +436,14 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                     let mut ranges: Vec<(u32, u32)> = Vec::new();
                     let mut reg_end = 0u64;
                     let mut reg_ok = false;
+                    let mut slots_n = 0u64;
+                    let chunk_slots: u32 = if sync_fast { 512 } else { 2048 };
                     for (from, to) in runs {
                         let (from, to) = (from as u64, to as u64);
                         let mut at = from;
                         while at < to {
                             if at >= reg_end {
-                                let (rend, ok) = crate::host::source_region(at as usize);
+                                let (rend, ok) = region_at(at as usize);
                                 reg_end = rend as u64;
                                 reg_ok = ok;
                             }
@@ -441,10 +454,11 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                                     .div_ceil(step)
                                     .min(u64::from(heap.desc.count));
                                 if first < last {
+                                    slots_n += last - first;
                                     let mut c = first as u32;
                                     let end_u = last as u32;
                                     while c < end_u {
-                                        let next = (c + 2048).min(end_u);
+                                        let next = (c + chunk_slots).min(end_u);
                                         ranges.push((c, next));
                                         c = next;
                                     }
@@ -453,7 +467,11 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             at = seg_end.max(at + 1);
                         }
                     }
-                    if ranges.len() >= 4 {
+                    if sync_fast {
+                        if !ranges.is_empty() {
+                            twin.sync_ranges_parallel(&ranges, slots_n, start, step);
+                        }
+                    } else if ranges.len() >= 4 {
                         use rayon::prelude::*;
                         let workers = rayon::current_num_threads().clamp(1, 6);
                         let chunk = ranges.len().div_ceil(workers);
