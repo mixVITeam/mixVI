@@ -53,10 +53,17 @@ def _read(path):
         elif element.tag == "row":
             row = {}
             for index, col in enumerate(element):
+                # A cell is readable text, a reference to one seen earlier, or a
+                # nested element (`<thread><tid/>...</thread>`) whose own text is
+                # empty and whose readable form is its `fmt` ("wine (0x90a53)
+                # (wine, pid: 7908)"). Without the `fmt` fallback every thread and
+                # process cell in the thread tables reads as an empty string.
                 value = col.text or ""
                 if not value and col.get("ref"):
                     value = shared.get(col.get("ref"), "")
-                elif col.get("id"):
+                elif not value and col.get("fmt"):
+                    value = col.get("fmt")
+                if col.get("id"):
                     shared[col.get("id")] = value
                 if index < len(columns):
                     row[columns[index]] = value

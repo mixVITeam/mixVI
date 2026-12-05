@@ -40,6 +40,7 @@ def summarize(trace, out_dir, frames_hint=0):
     frame_count = frames_hint or presents or len(frames) or 0
 
     labels = {}
+    buffers = {}
     for row in gpu:
         encoder = by_encoder.get(row.get("encoder-id"))
         if encoder is None:
@@ -56,6 +57,14 @@ def summarize(trace, out_dir, frames_hint=0):
         entry["intervals"] += 1
         entry["frames"].add(frame)
         entry["buffers"].add(buffer_label)
+        # A command buffer's own GPU time, which Instruments reports whether or
+        # not the Metal API layer managed to instrument the process.
+        buffer = buffers.setdefault(row.get("cmdbuffer-id") or "?", {
+            "gpu_ns": 0, "intervals": 0, "start_ns": _num(row.get("start")), "encoders": set(),
+        })
+        buffer["gpu_ns"] += _num(row.get("duration"))
+        buffer["intervals"] += 1
+        buffer["encoders"].add(row.get("encoder-id"))
     for encoder in encoders:
         label = encoder.get("encoder-label") or "(unlabelled)"
         entry = labels.setdefault(label, {
@@ -81,6 +90,18 @@ def summarize(trace, out_dir, frames_hint=0):
     rows.sort(key=lambda row: -row["gpu_ms_per_frame"])
     total_ns = sum(entry["gpu_ns"] for entry in labels.values())
     total_encode = sum(entry["encode_ns"] for entry in labels.values())
+    first = min((entry["start_ns"] for entry in buffers.values()), default=0)
+    buffer_rows = [
+        {
+            "id": key,
+            "gpu_ms": entry["gpu_ns"] / 1e6,
+            "intervals": entry["intervals"],
+            "encoders": len(entry["encoders"]),
+            "seconds": (entry["start_ns"] - first) / 1e9,
+        }
+        for key, entry in buffers.items()
+    ]
+    buffer_rows.sort(key=lambda row: -row["gpu_ms"])
     return {
         "frames": frame_count,
         "frames_from_trace": presents or len(frames),
@@ -90,6 +111,11 @@ def summarize(trace, out_dir, frames_hint=0):
         "encoders": len(encoders),
         "intervals": len(gpu),
         "labels": rows,
+        "buffers": buffer_rows[:20],
+        "buffer_count": len(buffer_rows),
+        "buffer_ms_total": sum(row["gpu_ms"] for row in buffer_rows),
+        "buffer_ms_largest": buffer_rows[0]["gpu_ms"] if buffer_rows else 0.0,
+        "buffer_seconds": (max(row["seconds"] for row in buffer_rows) if buffer_rows else 0.0),
     }
 
 
