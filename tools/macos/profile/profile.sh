@@ -19,6 +19,8 @@
 #                       side and the game's own frame lines still land in the report
 #     --no-sample       skip `sample` too, so a window measures the title with no
 #                       tool attached at all (what a window costs to watch)
+#     --set K=V         another environment setting for the launch (repeatable), so
+#                       a switch can be A/B'd against the same windows
 #
 # Each window is the whole Instruments attachment, so <seconds> is how long the GPU
 # is watched; `sample` covers the first 20 s of it. A window's own log lines are
@@ -41,6 +43,7 @@ anchor="launch"
 name=""
 trace_on=1
 sample_on=1
+extra_env=()
 window_start=""
 seconds=""
 windows=()
@@ -58,6 +61,7 @@ while [ $# -gt 0 ]; do
         --window) windows+=("$2"); shift 2 ;;
         --no-trace) trace_on=0; shift ;;
         --no-sample) sample_on=0; shift ;;
+        --set) extra_env+=("$2"); shift 2 ;;
         -h|--help) usage ;;
         *) if [ -z "$window_start" ]; then window_start=$1; shift
            elif [ -z "$seconds" ]; then seconds=$1; shift
@@ -96,6 +100,7 @@ if [ -z "$attach" ]; then
             VICTORY_PREWARM=0 \
             VICTORY_METAL_STATS=1 \
             VICTORY_METAL_PROFILE_LABELS=1 \
+            ${extra_env[@]+"${extra_env[@]}"} \
             tools/macos/play-main-mac.sh "$exe" --console series-s
     ) >> "$log" 2>&1 &
     launcher=$!
