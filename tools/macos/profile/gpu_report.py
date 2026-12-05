@@ -61,10 +61,11 @@ def summarize(trace, out_dir, frames_hint=0, pid=""):
     by_encoder = {row["encoder-id"]: row for row in encoders if row.get("encoder-id")}
     presents = sum(1 for row in assignments if row.get("has-present") not in ("", "0"))
     frames = {row.get("frame-number") for row in encoders if row.get("frame-number") not in ("", None, "0")}
-    # The game's own frame counter is the frame count the split divides by: a
-    # trace of a title that presents through a CAMetalLayer assigns frames to
-    # command buffers, and this build's presents are the frame boundaries.
-    frame_count = frames_hint or presents or len(frames) or 0
+    # What the split divides by: the trace's own presents when the API layer
+    # attached (they are this title's frame boundaries), otherwise the game's
+    # frame counter over the window, which overstates the ratio by however much
+    # of the window the ring buffer kept.
+    frame_count = presents or frames_hint or len(frames) or 0
 
     labels = {}
     buffers = {}

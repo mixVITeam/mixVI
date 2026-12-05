@@ -201,7 +201,7 @@ def gpu_section(args, window):
         return "\n".join(parts) + "\n"
     parts.append(f"{result['encoders']} encoders and {result['intervals']} GPU intervals were "
                  f"recorded, over {covered:.1f} s of the window's {window_seconds} s.\n")
-    if covered and covered < 0.5 * window_seconds:
+    if not per_frame_known and covered and covered < 0.5 * window_seconds:
         # Instruments keeps GPU and scheduler data in a ring buffer, so a long
         # window keeps only its tail. Dividing those totals by the whole window's
         # frame count would understate the GPU by the ratio of the two spans.
@@ -220,7 +220,11 @@ def gpu_section(args, window):
                      "does name comes from `metal-object-label` — the bridge's command-buffer "
                      "serials (`cb#<serial>`) and its present/upscale encoders. The table is "
                      "therefore per command buffer, not per pass.\n")
-    thin = bool(covered) and covered < 0.5 * window_seconds
+    # Per-frame columns need a frame count for the span the trace covers. The
+    # trace's own presents give one; without them, a window whose GPU table keeps
+    # only its tail cannot be normalised by the whole window's frame count.
+    per_frame_known = result.get("presents", 0) > 0
+    thin = not per_frame_known and bool(covered) and covered < 0.5 * window_seconds
     rows = []
     for row in result["labels"][:20]:
         stages = identities.get(row["label"][1:], []) if row["label"][:1] in "cr" else []
