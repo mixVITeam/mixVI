@@ -361,6 +361,10 @@ pub(crate) struct Recording {
     topology: u32,
     blend: [f32; 4],
     stencil: u32,
+    /// `OMSetSampleMaskX`'s quad mask, four bits for the four pixels of a
+    /// 2x2 quad (`crate::mask_count::quads`); `None` keeps every pixel, as
+    /// at the list's start.
+    sample_mask: Option<u8>,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
@@ -1350,6 +1354,11 @@ impl Recording {
             }
             // mac: the host's frame time, as f32 bits (`crate::exposure_rate`).
             (_, RootType::Other(victory_shader::emit::USER_FRAME_SECONDS)) => crate::exposure_rate::step_bits(),
+            // mac: the draw's quad sample mask, four bits for the pixels of
+            // its quad (`VICTORY_SAMPLE_MASK=1`, `crate::mask_count::quads`).
+            (_, RootType::Other(victory_shader::emit::USER_QUAD_SAMPLE_MASK)) => {
+                u32::from(self.sample_mask.unwrap_or(0xf))
+            }
             // A root view the shader reads through the heap
             // (`victory_shader::emit`, "Root SRVs and root UAVs"): the raw
             // view of the wrap (or contiguous multi-wrap span) holding the
@@ -2100,6 +2109,17 @@ extern "system" fn stencil_ref(this: This, reference: u32) {
         r.stencil = reference;
         r.pass_sref_dirty = true;
     });
+}
+
+/// `OMSetSampleMaskX` (list method 0x470), for a draw whose pixel program
+/// reads the mask (`VICTORY_SAMPLE_MASK=1`): the four pixels of a quad,
+/// from [`crate::mask_count::quads`]. Full again at the list's start and
+/// after a reset.
+pub(super) fn sample_mask(this: This, mask: u64) {
+    if !crate::mac_switches::sample_mask() {
+        return;
+    }
+    with_state(this, |r| r.sample_mask = crate::mask_count::quads(mask));
 }
 
 extern "system" fn heaps(this: This, count: u32, heaps: *const This) {

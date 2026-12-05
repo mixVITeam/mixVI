@@ -71,6 +71,10 @@ pub(crate) struct State {
     host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
     /// None leaves the host list's default bounds (0..1) in place.
     depth_bounds: Option<(f32, f32)>,
+    /// The quad sample mask of the draws under it (`OMSetSampleMaskX`, list
+    /// method 0x470), four bits for the four pixels of a 2x2 quad
+    /// (`crate::mask_count::quads`); `None` keeps every pixel.
+    sample_mask: Option<u8>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the host list has: pipeline, root signature, heaps.
@@ -644,6 +648,11 @@ impl State {
             (_, RootType::Other(victory_shader::emit::USER_FRAME_SECONDS)) => {
                 crate::exposure_rate::step_bits()
             }
+            // mac: the draw's quad sample mask, four bits for the pixels of
+            // its quad (`VICTORY_SAMPLE_MASK=1`, `crate::mask_count::quads`).
+            (_, RootType::Other(victory_shader::emit::USER_QUAD_SAMPLE_MASK)) => {
+                u32::from(self.sample_mask.unwrap_or(0xf))
+            }
             (Some(Root::View(address)), RootType::Descriptor) if dword < 2 => {
                 (address >> (32 * dword)) as u32
             }
@@ -697,6 +706,15 @@ impl State {
             .filter(|&&h| h != 0)
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| h.index(handle).is_some())
+    }
+
+    /// `OMSetSampleMaskX` (list method 0x470), for a draw whose pixel
+    /// program reads the mask (`VICTORY_SAMPLE_MASK=1`).
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        if !crate::mac_switches::sample_mask() {
+            return;
+        }
+        self.sample_mask = crate::mask_count::quads(mask);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {

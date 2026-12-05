@@ -1670,12 +1670,25 @@ extern "system" fn depth_order(this: This, first: u64, second: u64) {
 
 /// `OMSetSampleMaskX(mask)`, 0x470 in newer lists (the console SDK's
 /// name): a sample mask over a quad of pixels. shortcut: ignored (every
-/// sample written; see [`NEWER_METHODS`]). mac: its argument logged with
-/// `VICTORY_DEPTH_TOUCH_LOG=1` (`crate::depth_touch`), counted per list
-/// with the draws under it with `VICTORY_MASK_COUNT=1` (`crate::mask_count`),
-/// and masks that leave samples out counted with `VICTORY_SYNC_CENSUS=1`.
+/// sample written; see [`NEWER_METHODS`]). mac: with
+/// `VICTORY_SAMPLE_MASK=1` the draws under it read it, a pixel program
+/// discarding the pixels of a quad its mask leaves out (from BareMetalVI
+/// 41f52b2d); its argument logged with `VICTORY_DEPTH_TOUCH_LOG=1`
+/// (`crate::depth_touch`), counted per list with the draws under it with
+/// `VICTORY_MASK_COUNT=1` (`crate::mask_count`), and masks that leave
+/// samples out counted with `VICTORY_SYNC_CENSUS=1`.
 #[inline(never)]
 extern "system" fn sample_mask_x(this: This, mask: u64) {
+    #[cfg(windows)]
+    if crate::mac_switches::sample_mask() {
+        // The draws' pixel shaders read it as user data; the Metal path
+        // keeps it in the recording, the D3D12 path in the list's state.
+        if metal_lists() {
+            metal::sample_mask(this, mask);
+        } else {
+            with_state(this, |_, s| s.set_sample_mask(mask));
+        }
+    }
     if crate::mask_count::on() {
         crate::mask_count::mask(this, mask);
     }
