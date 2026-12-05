@@ -81,3 +81,6 @@ Thumbs.db
 AGENTS.md
 HANDOFF.md
 /target-own/
+
+# Python bytecode from the profiler scripts
+tools/macos/profile/__pycache__/
