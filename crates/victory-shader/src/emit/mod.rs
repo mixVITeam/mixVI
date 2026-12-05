@@ -297,6 +297,8 @@ mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
 #[cfg(test)]
+mod sample_mask_tests;
+#[cfg(test)]
 mod thread_counts_tests;
 #[cfg(all(test, windows))]
 mod halves_tests;
@@ -800,6 +802,13 @@ pub const USER_DISPATCH_THREADS: u32 = 0x106;
 /// only by translations made with [`Options::frame_seconds_at`], in place
 /// of the title's dword there.
 pub const USER_FRAME_SECONDS: u32 = 0x107;
+/// `RootType::Other` code of a user-data dword the host fills with the
+/// draw's quad sample mask, four bits for the four pixels of its 2×2 quad
+/// (bit 0 the top left, row-major), 0 for every pixel left out and 0xf for
+/// none: read only by translations made with
+/// [`Options::quad_sample_mask`], where the low bit of `SV_Position` picks
+/// the bit. From BareMetalVI 41f52b2d (PR #688). Mac.
+pub const USER_QUAD_SAMPLE_MASK: u32 = 0x108;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1044,6 +1053,16 @@ pub struct Options {
     /// title's auto-exposure step (`VICTORY_EXPOSURE_REALTIME`,
     /// `notes/white-flash.md`). The shader cache keys on it. Mac.
     pub frame_seconds_at: Option<u32>,
+    /// A pixel program discards the pixels of a 2×2 quad that the draw's
+    /// sample mask leaves out (the console's `OMSetSampleMaskX`, list method
+    /// 0x470; `lower::sample_mask`): the host passes four bits for the quad
+    /// in user data [`USER_QUAD_SAMPLE_MASK`], and the low bits of
+    /// `SV_Position` pick one. Off, a program that never reads the position
+    /// does not get it. The title sets 25, 50 and 75 % masks in
+    /// complementary pairs for its dithered transparency, which the temporal
+    /// upscaler expects. From BareMetalVI 41f52b2d (PR #688). The shader
+    /// cache keys on it. Mac (`VICTORY_SAMPLE_MASK=1`).
+    pub quad_sample_mask: bool,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
     /// read is kept for) no longer takes three lane-dependent inputs as
@@ -1696,6 +1715,7 @@ fn emit_form_with(
             gather_store_trace: options.gather_store_trace,
             phone_emissive_probe: options.phone_emissive_probe,
             frame_seconds_at: options.frame_seconds_at,
+            quad_sample_mask: options.quad_sample_mask,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,

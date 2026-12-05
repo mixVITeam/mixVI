@@ -4,7 +4,9 @@
 //! 16 bits for each pixel of a 2x2 quad (pixel i = bits 16i..16i+15), full =
 //! all ones; the title uses 25/50/75 % masks in complementary pairs for its
 //! dithered level-of-detail crossfades (`notes/borrow-sweep.md`, "Method
-//! 0x470 mask count"). The host ignores it today. With the switch on, each
+//! 0x470 mask count"). The host applies it with `VICTORY_SAMPLE_MASK=1`
+//! ([`quads`], `crate::mac_switches::sample_mask`); by default it is ignored.
+//! With the switch on, each
 //! list's current mask is tracked (full again at its creation and each
 //! reset; the title's state flush sets it, and nothing says it carries over
 //! from one list to the next), and each draw recorded is counted under it.
@@ -196,6 +198,20 @@ pub(crate) fn draw(list: This) {
     with(|c| c.draw(list as usize, shaders));
 }
 
+/// The four bits of the quad a console mask leaves on, one a pixel
+/// (`VICTORY_SAMPLE_MASK=1`): pixel 0 is the first 16-bit group and the
+/// groups run row-major, so bit 0 is the top left pixel; a group's bit 0 is
+/// its sample 0, the only sample a one-sample host target has. `None` keeps
+/// every pixel (`0xf`), where a translated program discards nothing.
+///
+/// The title's dithered transparency sets 25, 50 and 75 % masks in
+/// complementary pairs, so the pairs' bits add up to `0xf` and no pixel goes
+/// unwritten between them.
+pub(crate) fn quads(mask: u64) -> Option<u8> {
+    let pixels = (0..4).fold(0u8, |bits, pixel| bits | (((mask >> (16 * pixel)) & 1) as u8) << pixel);
+    (pixels != 0xf).then_some(pixels)
+}
+
 /// A pipeline's (pixel, vertex or mesh) shader hashes, 0 for none.
 fn shaders(pipeline: usize) -> (u64, u64) {
     let hash = |stages: &[&str]| {
@@ -224,6 +240,25 @@ mod tests {
 
     const HALF: u64 = 0xffff_0000_0000_ffff;
     const QUARTER: u64 = 0xffff;
+
+    /// Sample 0 of each pixel is one bit of its 16-bit group, row-major in
+    /// the quad; a full mask is nothing to discard.
+    #[test]
+    fn a_console_mask_is_one_bit_a_pixel_of_the_quad() {
+        // A 50 % checkerboard's two halves: the left column, then the right.
+        assert_eq!(quads(0x0000_ffff_0000_ffff), Some(0b0101));
+        assert_eq!(quads(0xffff_0000_ffff_0000), Some(0b1010));
+        // 25 and 75 %: the top left pixel, then the other three.
+        assert_eq!(quads(0x0000_0000_0000_ffff), Some(0b0001));
+        assert_eq!(quads(0xffff_ffff_ffff_0000), Some(0b1110));
+        // Sample 0 of the last pixel alone, and a sample that is not 0: the
+        // host's one sample is the group's bit 0, so only that keeps a
+        // pixel.
+        assert_eq!(quads(1 << 48), Some(0b1000));
+        assert_eq!(quads(1 << 49), Some(0));
+        assert_eq!(quads(0), Some(0));
+        assert_eq!(quads(u64::MAX), None);
+    }
 
     #[test]
     fn draws_count_under_the_mask_set() {

@@ -505,6 +505,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And the console's quad sample mask (`VICTORY_SAMPLE_MASK=1`); off,
+    // nothing.
+    let key = if options.quad_sample_mask {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"quad sample mask");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And title-memory reads across a page (`VICTORY_CROSS_PAGE_READS=1`);
     // off, nothing.
     let key = if options.cross_page_reads {
@@ -837,6 +847,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         pppc_scalar_origins: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
+        // The console's quad sample mask on the draws under it
+        // (`VICTORY_SAMPLE_MASK=1`).
+        quad_sample_mask: crate::mac_switches::sample_mask(),
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,

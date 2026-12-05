@@ -45,6 +45,7 @@ const ORDER: Mac = Mac {
     metal_bvh_read_feedback_only: false,
     wave32_mask_joins: false,
     frame_seconds_at: None,
+    quad_sample_mask: false,
     uniform_strict: false,
     halves_order: false,
     fast_math: false,

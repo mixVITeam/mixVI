@@ -45,6 +45,7 @@ pub(crate) mod lds_rounds;
 mod mac;
 mod mesh;
 mod quad_swap;
+pub(crate) mod sample_mask;
 mod thread_counts;
 mod together;
 pub(crate) mod uav_order;
@@ -1852,6 +1853,7 @@ impl<'a> Lower<'a> {
         }
         self.find_sections();
         self.inputs()?;
+        self.apply_quad_sample_mask()?;
         // Mac (`Options::thread_counts`): EXEC on entry is the lanes a
         // dispatch counted in threads launches.
         if p.thread_counts {
