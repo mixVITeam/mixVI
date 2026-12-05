@@ -29,6 +29,10 @@ mod mac;
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
 mod menu;
+// macOS port: `VICTORY_INPUT_SCRIPT=<file>`, a virtual pad following a timeline
+// (benchmark routes).
+#[path = "gameinput_script.rs"]
+mod gameinput_script;
 
 /// A `VICTORY_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
@@ -171,7 +175,6 @@ fn fallback(keys: &[KeyState]) -> PadState {
 }
 
 /// Combines `extra` (from `VICTORY_KEYS`) onto `base` (a physical host pad).
-#[cfg(any(test, feature = "diagnostics"))]
 fn merge_pad(base: PadState, extra: PadState) -> PadState {
     PadState {
         buttons: base.buttons | extra.buttons,
@@ -181,6 +184,24 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
         left_y: (base.left_y + extra.left_y).clamp(-1.0, 1.0),
         right_x: (base.right_x + extra.right_x).clamp(-1.0, 1.0),
         right_y: (base.right_y + extra.right_y).clamp(-1.0, 1.0),
+    }
+}
+
+/// The keyboard's stand-in pad: the keys, the scripted ones (`VICTORY_KEYS`)
+/// over them, and the input script's pad (`VICTORY_INPUT_SCRIPT`) last.
+fn stand_in(keys: &[KeyState], scripted: &[KeyState], script: Option<PadState>) -> PadState {
+    let pad = fallback(keys);
+    #[cfg(any(test, feature = "diagnostics"))]
+    let pad = if scripted.is_empty() {
+        pad
+    } else {
+        merge_pad(pad, fallback(scripted))
+    };
+    #[cfg(not(any(test, feature = "diagnostics")))]
+    let _ = scripted;
+    match script {
+        Some(script) => merge_pad(pad, script),
+        None => pad,
     }
 }
 
@@ -394,6 +415,8 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// macOS port: our input switches.
     mac: mac::Mac,
+    /// macOS port: `VICTORY_INPUT_SCRIPT`'s timeline (`gameinput_script.rs`).
+    script: Option<gameinput_script::Runner>,
 }
 
 pub struct Hub {
@@ -439,6 +462,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 mac: mac::Mac::default(),
+                script: None,
             }),
             returned: Condvar::new(),
         }));
@@ -456,6 +480,8 @@ impl Hub {
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, mac::one_pad_from_env());
         hub.state().mac = mac::Mac::from_env();
+        // macOS port: the benchmark route, if this run was given one.
+        hub.state().script = gameinput_script::Runner::from_env();
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -533,6 +559,16 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // macOS port: `VICTORY_INPUT_SCRIPT` (gameinput_script.rs): the pad a
+        // route's timeline gives, and what it did since the last poll.
+        let script = self.script.as_mut().map(|script| {
+            let (frames, _) = victory_gpu::queue::last_presented();
+            let (pad, lines) = script.step(now as f64 / 1_000_000.0, frames);
+            for line in &lines {
+                tracing::info!("{line}");
+            }
+            pad
+        });
         // A wireless receiver answers for a switched-off pad with an all-zero
         // report; ignore a slot until its current connection reports input.
         let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| {
@@ -545,9 +581,16 @@ impl State {
             }
             self.seen_input[slot].then_some(pad)
         });
+        if script.is_some() {
+            // While a route runs its pad is the only pad: nothing a controller
+            // does reaches the title.
+            pads = [None; PADS];
+            self.seen_input = [false; PADS];
+        }
         self.mac.dead_zones(&mut pads);
+        let keyboard = stand_in(&keys, scripted, script);
         if one_pad {
-            return self.poll_one_pad(devices, pads, keys, scripted, now, events);
+            return self.poll_one_pad(devices, pads, keys, keyboard, now, events);
         }
         #[cfg(any(test, feature = "diagnostics"))]
         merge_scripted(&mut pads, scripted);
@@ -558,14 +601,7 @@ impl State {
             let pad = self.mac.latch(slot, pad, now);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| {
-            let base = fallback(&keys);
-            #[cfg(any(test, feature = "diagnostics"))]
-            if !scripted.is_empty() {
-                return merge_pad(base, fallback(scripted));
-            }
-            base
-        });
+        let fallback = (!any_pad).then_some(keyboard);
         let fallback = self.mac.latch(FALLBACK, fallback, now);
         self.update(
             devices,
@@ -586,7 +622,7 @@ impl State {
         devices: &[Device; DEVICES],
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
-        scripted: &[KeyState],
+        keyboard: PadState,
         now: u64,
         mut events: Vec<Event>,
     ) -> Vec<Event> {
@@ -594,18 +630,9 @@ impl State {
             let _ = self.mac.latch(slot, None, now);
             self.update(devices, slot, None, now, &mut events);
         }
-        let base = fallback(&keys);
-        #[cfg(any(test, feature = "diagnostics"))]
-        let base = if scripted.is_empty() {
-            base
-        } else {
-            merge_pad(base, fallback(scripted))
-        };
-        #[cfg(not(any(test, feature = "diagnostics")))]
-        let _ = scripted;
         let pad = self
             .mac
-            .latch(FALLBACK, Some(mac::one_pad(base, &pads)), now);
+            .latch(FALLBACK, Some(mac::one_pad(keyboard, &pads)), now);
         self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1793,6 +1820,41 @@ mod tests {
         assert_eq!(log.lock().unwrap().len(), 1);
         set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
         assert_eq!(host.lock().unwrap().rumble.len(), 1);
+    }
+
+    /// `VICTORY_INPUT_SCRIPT`: while a route runs, its pad is the only pad.
+    #[test]
+    fn the_input_script_takes_the_host_pads_place() {
+        let (hub, host) = fake_with(true);
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            left_x: 1.0,
+            ..Default::default()
+        });
+        hub.poll();
+        let held = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!((pad(held).buttons, pad(held).left_x), (B, 1.0));
+        release(held);
+
+        // A route: forward on the left stick from its first frame, no buttons
+        // (the frame clock is the one a test can drive: no frames presented).
+        let route = gameinput_script::parse("clock frame\n0.0 LY 1.0 600.0\n").expect("parses");
+        hub.state().script =
+            Some(gameinput_script::Runner::of("test.txt".into(), route, 1.0 / 15.0));
+        hub.poll();
+        let routed = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let state = pad(routed);
+        // The host pad's button and its sideways stick are gone.
+        assert_eq!((state.buttons, state.left_x, state.left_y), (0, 0.0, 1.0));
+        assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
+        release(routed);
+
+        // The keyboard still presses into the same pad, as `VICTORY_KEYS` does.
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        let both = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!((pad(both).buttons, pad(both).left_y), (A, 1.0));
+        release(both);
     }
 
     /// Off (the default), the stand-in has no motors and its rumble goes

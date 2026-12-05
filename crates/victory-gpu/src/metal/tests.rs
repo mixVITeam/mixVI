@@ -1815,3 +1815,77 @@ fn mixed_depth_plane_round_trip_preserves_stencil_and_clipped_region() {
         m.release(object);
     }
 }
+
+/// D3D11.3 functional spec 5.2.3.1: a render target of a UINT or SINT format
+/// cleared with floating point values takes "the closest value" (round to
+/// nearest even, as 3.2.2 says for integer targets, clamped to the format's
+/// range); NaN clears to 0, as 5.2.3.3 states for `ClearView`. This covers the
+/// full-target clear, which the bridge makes with the pass's load action.
+#[test]
+fn integer_render_targets_clear_to_the_closest_value() {
+    let Some(m) = bridge("integer_render_targets_clear_to_the_closest_value") else { return };
+    let cases: [(u64, [f32; 4], [u32; 4]); 6] = [
+        (format::mtl::RGBA32_UINT, [f32::INFINITY, f32::NAN, -1.0, 2.5], [u32::MAX, 0, 0, 2]),
+        (
+            format::mtl::RGBA32_SINT,
+            [f32::NEG_INFINITY, f32::INFINITY, -2.5, f32::NAN],
+            [i32::MIN as u32, i32::MAX as u32, -2i32 as u32, 0],
+        ),
+        (format::mtl::RGBA8_UINT, [300.0, 1.5, 0.5, 254.5], [255, 2, 0, 254]),
+        (format::mtl::RGBA8_SINT, [-1.0, 200.0, -200.0, 1.5], [-1i32 as u32, 127, -128i32 as u32, 2]),
+        (format::mtl::RGBA16_SINT, [-40000.0, 40000.0, -1.5, f32::NAN], [-32768i32 as u32, 32767, -2i32 as u32, 0]),
+        (format::mtl::RGB10A2_UINT, [2000.0, 0.5, 2.5, 7.0], [1023, 0, 2, 3]),
+    ];
+    let memory = Memory::new(1 << 16);
+    let out = m.wrap(memory.at, memory.len).expect("wrap");
+    let mut wrong = Vec::new();
+    for (fmt, colour, want) in cases {
+        let target = m
+            .texture(TextureArgs { kind: 2, format: fmt, width: 1, height: 1, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("integer target");
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, colour)], None, None, (1, 1), 1, 1);
+        s.end_pass();
+        // One texel, a row of the format's own width.
+        let row = match fmt {
+            format::mtl::RGBA8_UINT | format::mtl::RGBA8_SINT | format::mtl::RGB10A2_UINT => 4,
+            format::mtl::RGBA16_SINT => 8,
+            _ => 16,
+        };
+        s.download(target.handle, 0, 0, [0; 3], [1, 1, 1], out.handle, 0, row, row);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // Each channel as a 32-bit word, signed channels sign-extended.
+        let got: [u32; 4] = match fmt {
+            format::mtl::RGBA8_UINT | format::mtl::RGBA8_SINT => {
+                let b = memory.bytes();
+                if fmt == format::mtl::RGBA8_SINT {
+                    std::array::from_fn(|i| i32::from(b[i] as i8) as u32)
+                } else {
+                    std::array::from_fn(|i| u32::from(b[i]))
+                }
+            }
+            format::mtl::RGBA16_SINT => {
+                let b = memory.bytes();
+                std::array::from_fn(|i| i32::from(i16::from_le_bytes([b[2 * i], b[2 * i + 1]])) as u32)
+            }
+            format::mtl::RGB10A2_UINT => {
+                let b = memory.bytes();
+                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                [w & 0x3ff, w >> 10 & 0x3ff, w >> 20 & 0x3ff, w >> 30]
+            }
+            _ => {
+                let b = memory.bytes();
+                std::array::from_fn(|i| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]))
+            }
+        };
+        m.release(target.handle);
+        if got != want {
+            wrong.push(format!("format {fmt} cleared with {colour:?}: got {got:x?}, want {want:x?}"));
+        }
+    }
+    m.release(out.handle);
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}

@@ -1022,6 +1022,7 @@ impl Recording {
                 "20b78ee12ecdb57d" => "sun-cascade-checkerboard-pppc",
                 "d7db57731ada919b" => "sun-cascade-alpha-pppc",
                 "f133e35efed2a48a" => "sun-cascade-alpha-checkerboard-pppc",
+                "fa0bd10a35bfef3c" => "sun-misc-alpha-pppc",
                 _ => return,
             }
         } else if matches!(hash, "f133e35efed2a48a" | "ce79e9eba7ae0348") {

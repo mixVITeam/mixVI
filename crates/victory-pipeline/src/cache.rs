@@ -46,6 +46,13 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
+    /// The entry `converter` made of `input`, if there is one: nothing is
+    /// converted. As [`Cache::get_or_convert`], it asks for no metadata.
+    pub fn find(&self, converter: &dyn Converter, input: &[u8]) -> Option<PathBuf> {
+        let path = self.path_for(&CacheKey::new(converter, input));
+        published(&path).then_some(path)
+    }
+
     /// Returns the cached output for `input`, converting it first if needed.
     ///
     /// Asks for no file's or folder's metadata, which under Wine is a call
@@ -168,6 +175,22 @@ mod tests {
         let b = cache.get_or_convert(&conv, b"abc").unwrap();
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn find_converts_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        assert_eq!(cache.find(&conv, b"abc"), None);
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 0);
+        let made = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(cache.find(&conv, b"abc"), Some(made));
+        assert_eq!(cache.find(&conv, b"abd"), None);
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
     }
 

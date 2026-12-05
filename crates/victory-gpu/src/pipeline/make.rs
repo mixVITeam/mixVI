@@ -23,7 +23,7 @@
 //! is lost.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,9 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// Its place in an earlier run's order of first use, if it was started
+    /// early (mac, `VICTORY_PIPELINE_FIRST_USE_ORDER`); `usize::MAX`: none.
+    place: AtomicUsize,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -92,6 +95,23 @@ impl Pending {
             metal: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
+            place: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Translates its shaders unless it is made already: what a translator
+    /// does ahead of the workers (mac, [`super::ahead`]). A shader another
+    /// thread is translating is waited for.
+    pub(super) fn translate(&self) {
+        if self.made.get().is_some() {
+            return;
+        }
+        for s in &self.shaders {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.translated().is_some()))
+                .is_err()
+            {
+                tracing::error!(shader = ?s, "a shader's translation ahead of its pipeline panicked");
+            }
         }
     }
 
@@ -389,8 +409,28 @@ pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
     if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        // mac: made in the order an earlier run first drew with them.
+        if super::ahead::first_use_order()
+            && let Some(place) = super::library::early_place(&p.key)
+        {
+            p.place.store(place, Ordering::Relaxed);
+        }
         start(p, false);
     }
+}
+
+/// Puts `p` in the queue `queue` (`now`: the one draws wait for): at its
+/// end, or, among the pipelines started early and with
+/// `VICTORY_PIPELINE_FIRST_USE_ORDER`, at its place in an earlier run's
+/// order of first use (mac, [`super::ahead`]).
+pub(super) fn put(queue: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>, now: bool) {
+    let place = p.place.load(Ordering::Relaxed);
+    if now || place == usize::MAX {
+        queue.push_back(p);
+        return;
+    }
+    let at = super::ahead::slot(queue.len(), |i| queue[i].place.load(Ordering::Relaxed), place);
+    queue.insert(at, p);
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -514,8 +554,11 @@ fn queue(p: Arc<Pending>, now: bool) {
         }
         return;
     }
+    // mac: its shaders translated ahead of the workers, if the run has
+    // translators (`VICTORY_TRANSLATE_WORKERS`).
+    super::ahead::offer(&p, now);
     let (lock, work) = &QUEUES[kind];
-    lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)].push_back(p);
+    put(&mut lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)], p, now);
     work.notify_one();
 }
 

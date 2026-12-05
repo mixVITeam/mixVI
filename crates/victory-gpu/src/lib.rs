@@ -104,6 +104,10 @@ mod hold;
 mod host;
 #[cfg(windows)]
 mod indirect;
+// mac: float clear values for integer render targets (D3D11.3 5.2.3.1);
+// plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod int_clear;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
