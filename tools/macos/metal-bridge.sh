@@ -64,7 +64,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 24
+#define ABI 25
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -479,6 +479,15 @@ static _Atomic u64 *gpu_word;
 // caller hands the words (`VICTORY_METAL_WAIT_STATS`).
 static _Atomic u64 *gap_word;
 static _Atomic u64 *gap_count_word;
+// That gap split at the commit: how late a command buffer was committed past
+// the previous one's GPU end (the GPU had drained: the work arrived late) and
+// how many commits that is, then - for a commit made while the GPU was still
+// busy - the time from the commit to the GPU starting it (the driver's
+// turnaround) and how many commits that is.
+static _Atomic u64 *late_word;
+static _Atomic u64 *late_count_word;
+static _Atomic u64 *busy_delay_word;
+static _Atomic u64 *busy_delay_count_word;
 // The end of the last command buffer the GPU finished, in its own clock
 // (`GPUEndTime`).
 static _Atomic u64 last_gpu_end;
@@ -1010,7 +1019,7 @@ static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, gap_ns, gaps, max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, gap_ns, gaps, late_ns, late_count, busy_delay_ns, busy_delay_count, max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1051,6 +1060,11 @@ static NTSTATUS init(void *p)
         // 0: the caller does not ask for the gaps between command buffers.
         gap_word = (_Atomic u64 *)(uintptr_t)a->gap_ns;
         gap_count_word = (_Atomic u64 *)(uintptr_t)a->gaps;
+        // 0: the caller does not ask for the gap split at the commit.
+        late_word = (_Atomic u64 *)(uintptr_t)a->late_ns;
+        late_count_word = (_Atomic u64 *)(uintptr_t)a->late_count;
+        busy_delay_word = (_Atomic u64 *)(uintptr_t)a->busy_delay_ns;
+        busy_delay_count_word = (_Atomic u64 *)(uintptr_t)a->busy_delay_count;
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
@@ -4873,6 +4887,11 @@ static NTSTATUS submit(void *p)
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
         if (depth_slot >= 0) depth_ring_serial[depth_slot] = serial;
         [commands encodeSignalEvent:event value:serial];
+        // When this command buffer is handed to the GPU, in the same clock
+        // `GPUStartTime`/`GPUEndTime` read (both are `mach_absolute_time`
+        // based), written as the commit returns: what the completion handler
+        // below compares a gap against (`VICTORY_METAL_WAIT_STATS`).
+        __block u64 commit_ns = 0;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, and depth-sync buffers alive until the GPU finishes.
             (void)scratch;
@@ -4888,14 +4907,30 @@ static NTSTATUS submit(void *p)
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
             // The GPU sat idle from the end of the last command buffer this GPU
             // finished to the start of this one (`VICTORY_METAL_WAIT_STATS`).
-            if (gap_word && done.status == MTLCommandBufferStatusCompleted
+            if ((gap_word || late_word) && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime) {
                 u64 start = (u64)(done.GPUStartTime * 1e9), end = (u64)(done.GPUEndTime * 1e9);
                 u64 ran = atomic_load(&last_gpu_end);
                 // Over a second apart is a stalled run, not a gap in a frame.
                 if (ran && start > ran && start - ran < 1000000000ull) {
-                    atomic_fetch_add(gap_word, start - ran);
-                    atomic_fetch_add(gap_count_word, 1);
+                    if (gap_word) {
+                        atomic_fetch_add(gap_word, start - ran);
+                        atomic_fetch_add(gap_count_word, 1);
+                    }
+                    // The same gap, split where the commit happened: committed
+                    // past the previous end means the GPU had already drained
+                    // (the work arrived late); committed before it means the
+                    // GPU was still busy, so what the buffer waited for is the
+                    // driver starting it, `start - commit_ns`.
+                    if (commit_ns && commit_ns > ran) {
+                        if (late_word) {
+                            atomic_fetch_add(late_word, commit_ns - ran);
+                            atomic_fetch_add(late_count_word, 1);
+                        }
+                    } else if (commit_ns && busy_delay_word) {
+                        atomic_fetch_add(busy_delay_word, start - commit_ns);
+                        atomic_fetch_add(busy_delay_count_word, 1);
+                    }
                 }
                 while (ran < end && !atomic_compare_exchange_weak(&last_gpu_end, &ran, end)) {}
             }
@@ -4903,6 +4938,9 @@ static NTSTATUS submit(void *p)
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
+        // Stamped before the commit, so the handler above never reads 0 and a
+        // buffer that finishes at once still has a commit time.
+        if (late_word || busy_delay_word) commit_ns = now_ns();
         [commands commit];
         u64 ts5 = st_on ? now_ns() : 0;
         if (st_on) {

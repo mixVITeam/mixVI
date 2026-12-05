@@ -874,6 +874,13 @@ fn workers() {
                             owed.staging.extend(next_owed.staging);
                         }
                     }
+                    // Nothing is queued behind it, so it becomes a command
+                    // buffer of its own (`VICTORY_METAL_WAIT_STATS`).
+                    if q.is_empty()
+                        && matches!(job, SubmitJob::Batch { ref words, .. } if !words.is_empty())
+                    {
+                        crate::waitstats::note_empty_queue_submit();
+                    }
                     job
                 };
                 SUBMIT_PHASE.store(job.phase(), Ordering::Relaxed);

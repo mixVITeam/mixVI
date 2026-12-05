@@ -38,6 +38,7 @@ pub(crate) use bridge::{
     ViewArgs, blend_word,
 };
 pub(crate) use stream::{Handle, Stream};
+use crate::waitstats::GpuTotals;
 
 /// Whether `VICTORY_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
@@ -83,19 +84,41 @@ static GPU_NS: AtomicU64 = AtomicU64::new(0);
 /// when `VICTORY_METAL_WAIT_STATS` asks, and hands 0 otherwise).
 static GPU_GAP_NS: AtomicU64 = AtomicU64::new(0);
 static GPU_GAPS: AtomicU64 = AtomicU64::new(0);
+/// Those gaps split where the commit happened: the time command buffers were
+/// committed after the previous one had drained, and how many; then the time
+/// from a commit to the GPU starting it while it was still busy, and how many
+/// (ns; the library adds them only when `VICTORY_METAL_WAIT_STATS` asks).
+static GPU_LATE_NS: AtomicU64 = AtomicU64::new(0);
+static GPU_LATES: AtomicU64 = AtomicU64::new(0);
+static GPU_BUSY_DELAY_NS: AtomicU64 = AtomicU64::new(0);
+static GPU_BUSY_DELAYS: AtomicU64 = AtomicU64::new(0);
 
 /// Once a frame, on the present thread: the GPU's idle time since the last
-/// call goes to the wait diagnostic (`crate::waitstats`).
+/// call, and its split, go to the wait diagnostic (`crate::waitstats`).
 pub(crate) fn wait_stats_frame(frame: u64) {
-    static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
-    let (sum, gaps) = (GPU_GAP_NS.load(Ordering::Relaxed), GPU_GAPS.load(Ordering::Relaxed));
-    let (gap_ns, gaps) = {
+    static LAST: Mutex<GpuTotals> = Mutex::new(GpuTotals {
+        gap_ns: 0,
+        gaps: 0,
+        late_ns: 0,
+        late_count: 0,
+        busy_delay_ns: 0,
+        busy_count: 0,
+    });
+    let now = GpuTotals {
+        gap_ns: GPU_GAP_NS.load(Ordering::Relaxed),
+        gaps: GPU_GAPS.load(Ordering::Relaxed),
+        late_ns: GPU_LATE_NS.load(Ordering::Relaxed),
+        late_count: GPU_LATES.load(Ordering::Relaxed),
+        busy_delay_ns: GPU_BUSY_DELAY_NS.load(Ordering::Relaxed),
+        busy_count: GPU_BUSY_DELAYS.load(Ordering::Relaxed),
+    };
+    let since = {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let since = (sum.saturating_sub(last.0), gaps.saturating_sub(last.1));
-        *last = (sum, gaps);
+        let since = now.since(*last);
+        *last = now;
         since
     };
-    crate::waitstats::frame(frame, gap_ns, gaps);
+    crate::waitstats::frame(frame, since);
 }
 
 fn make() -> Result<Metal, String> {
@@ -108,6 +131,10 @@ fn make() -> Result<Metal, String> {
         gpu_ns: GPU_NS.as_ptr() as u64,
         gap_ns: if crate::waitstats::on() { GPU_GAP_NS.as_ptr() as u64 } else { 0 },
         gaps: if crate::waitstats::on() { GPU_GAPS.as_ptr() as u64 } else { 0 },
+        late_ns: if crate::waitstats::on() { GPU_LATE_NS.as_ptr() as u64 } else { 0 },
+        late_count: if crate::waitstats::on() { GPU_LATES.as_ptr() as u64 } else { 0 },
+        busy_delay_ns: if crate::waitstats::on() { GPU_BUSY_DELAY_NS.as_ptr() as u64 } else { 0 },
+        busy_delay_count: if crate::waitstats::on() { GPU_BUSY_DELAYS.as_ptr() as u64 } else { 0 },
         max_buffer: 0,
         working_set: 0,
         unified: 0,
