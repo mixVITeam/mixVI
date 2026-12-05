@@ -139,7 +139,10 @@ def attribute(report, module="victory.exe"):
             # An address outside every image range is translated code; `sample`
             # still labels it ("<unknown binary>", "Rosetta JIT"), which is more
             # than a shared "<translated>" would say.
-            where = image["image"].lstrip("+") if image else (_image_name(frame["name"]) or "translated")
+            # `sample` prints an unknown image as "<unknown binary>"; the key adds
+            # its own brackets, so keep the name bare.
+            where = (image["image"].lstrip("+") if image
+                     else (_image_name(frame["name"]).strip("<>") or "translated"))
             key = (f"<{where}>", None, symbol)
         else:
             # A frame with no address is one `sample` could not resolve at all;

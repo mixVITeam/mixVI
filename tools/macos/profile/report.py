@@ -272,7 +272,7 @@ def cpu_section(args):
         rows.append([
             f"{row['percent']:.2f}%",
             row["own"],
-            f"`{row['marker'] or '-'}`",
+            f"`{row['marker'] or row['module'] or '-'}`",
             (row.get("symbol") or row["name"])[:120],
             row["waiting"] or "-",
         ])
