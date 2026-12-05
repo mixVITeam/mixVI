@@ -756,6 +756,13 @@ impl MetalPipeline {
 /// Counts a pipeline made of kind `kind` (compute, vertex, mesh, geometry).
 fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
     MADE[kind].fetch_add(1, Ordering::Relaxed);
+    // The bridge labels its encoders with the pipeline handle
+    // (`VICTORY_METAL_PROFILE_LABELS=1`); this line turns that handle into the
+    // shader hashes a trace reports, so `tools/macos/profile/` can name them.
+    if crate::switch::on("VICTORY_METAL_PROFILE_LABELS") {
+        let stages: Vec<String> = p.stages.iter().map(|(s, _)| format!("{}:{}", s.stage, s.hash)).collect();
+        tracing::info!(kind, handle = p.handle, stages = ?stages, "metal pipeline identity");
+    }
     p
 }
 

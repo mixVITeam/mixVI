@@ -490,6 +490,21 @@ static int stats_enabled(void)
     return metal_stats;
 }
 
+// Opt-in Instruments labels (`VICTORY_METAL_PROFILE_LABELS=1`): names every
+// command buffer and encoder after the pipeline it runs, so a trace's GPU
+// intervals attribute time per shader (`tools/macos/profile/`). The Rust side
+// prints each pipeline's handle and shader hash under the same switch. Labels
+// cost nothing when no recorder is attached; off by default.
+static int profile_labels = -1;
+static int labels_enabled(void)
+{
+    if (profile_labels < 0) {
+        const char *v = getenv("VICTORY_METAL_PROFILE_LABELS");
+        profile_labels = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return profile_labels;
+}
+
 static void stats_maybe_report_locked(void)
 {
     if (!stats_enabled()) return;
@@ -1360,6 +1375,7 @@ static NTSTATUS present(void *p)
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        if (labels_enabled()) commands.label = @"present";
         int commands_have_blit = 0;
         id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
         if (mfx_spatial_enabled && pipeline && present_src &&
@@ -1412,6 +1428,7 @@ static NTSTATUS present(void *p)
                         commands_have_blit = 0;
                     }
                     id<MTLCommandBuffer> mfx_commands = [queue commandBuffer];
+                    if (labels_enabled()) mfx_commands.label = @"metalfx";
                     [scaler encodeToCommandBuffer:mfx_commands];
                     scaler.colorTexture = nil;
                     scaler.outputTexture = nil;
@@ -1438,6 +1455,7 @@ static NTSTATUS present(void *p)
             }
         }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        if (labels_enabled()) encoder.label = @"present";
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
@@ -2343,6 +2361,30 @@ enum {
     K_PROBE_CLAMPED_MESH = 27, // output buffer, records to capture
 };
 
+// The pipeline an encoder created at word `at` will first run. Read ahead
+// because a label set after encoding starts is merged into the old one, not
+// replaced, so an encoder is named once, when it is created.
+static u64 first_pipeline(const u64 *w, u64 at, u64 words, int render)
+{
+    for (u64 i = at; i < words;) {
+        u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
+        if (l == 0 || i + l > words) return 0;
+        const u64 *o = w + i + 1;
+        if (render) {
+            if (k == K_RENDER_PIPELINE && l == 3) return o[0];
+            if (k == K_END_PASS) return 0;
+        } else if (k == K_DISPATCH && l == 12) {
+            return o[0];
+        } else if (k == K_INDIRECT && l == 17 && o[0] == 2) {
+            return o[8];
+        } else if (k == K_PASS || k == K_END_PASS) {
+            return 0;
+        }
+        i += l;
+    }
+    return 0;
+}
+
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
 // index counts to 2^24, instances to 2^26 vertex instances, groups to
@@ -3225,6 +3267,9 @@ static NTSTATUS submit(void *p)
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        // The label look-ahead's own copy: cases below shadow `w` with a local.
+        const u64 *stream = w;
+        u64 stream_words = a->words;
         int st_on = stats_enabled();
         u64 ts0 = st_on ? now_ns() : 0;
         // Encoded and committed under the submit lock, in one piece: fence
@@ -3232,6 +3277,7 @@ static NTSTATUS submit(void *p)
         pthread_mutex_lock(&submit_lock);
         u64 ts1 = st_on ? now_ns() : 0;
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        if (labels_enabled()) commands.label = [NSString stringWithFormat:@"cb#%llu", last_serial + 1];
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
@@ -3268,9 +3314,11 @@ static NTSTATUS submit(void *p)
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+            if (labels_enabled()) compute.label = [NSString stringWithFormat:@"c%llu", first_pipeline(stream, at, stream_words, 0)]; \
             [compute waitForFence:fence]; st_cenc++; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             blit = [commands blitCommandEncoder]; \
+            if (labels_enabled()) blit.label = @"blit"; \
             [blit waitForFence:fence]; st_benc++; }
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -3789,6 +3837,7 @@ static NTSTATUS submit(void *p)
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
+                if (labels_enabled()) render.label = [NSString stringWithFormat:@"r%llu", first_pipeline(stream, at + len, stream_words, 1)];
                 st_renc++;
                 RESET_RENDER_CACHE();
                 [render waitForFence:fence beforeStages:ALL_RENDER];
