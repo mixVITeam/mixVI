@@ -87,6 +87,27 @@ say "windows: $(printf '%s ' $sorted); reports under $out_root/profile-$id"
 
 launcher=""
 game_pid=""
+stopped=""
+# Ends the game this run started, on every way out: the end of the run, a
+# failed command under `set -e`, or Ctrl-C. Otherwise the game outlives the
+# script while the lock goes with the launcher.
+stop_game() {
+    [ -z "$attach" ] && [ -z "$stopped" ] || return 0
+    stopped=1
+    [ -n "$launcher" ] || return 0
+    say "stopping the game"
+    [ -n "$game_pid" ] || game_pid=$(find_game 2>/dev/null || true)
+    [ -n "$game_pid" ] && kill -TERM "$game_pid" 2>/dev/null || true
+    alive "$launcher" && kill -TERM "$launcher" 2>/dev/null || true
+    for _ in $(seq 1 15); do
+        alive "$launcher" || break
+        sleep 1
+    done
+    [ -n "$game_pid" ] && kill -KILL "$game_pid" 2>/dev/null || true
+    kill -KILL "$launcher" 2>/dev/null || true
+}
+trap stop_game EXIT
+trap 'exit 130' INT TERM HUP
 before=$(/usr/bin/pgrep -f -- "victory.exe" 2>/dev/null | tr '\n' ' ')
 if [ -z "$attach" ]; then
     say "starting the game"
@@ -220,14 +241,4 @@ for spec in $sorted; do
     say "report: $report"
 done
 
-if [ -z "$attach" ]; then
-    say "stopping the game"
-    [ -n "$game_pid" ] && kill -TERM "$game_pid" 2>/dev/null || true
-    [ -n "$launcher" ] && { alive "$launcher" && kill -TERM "$launcher" 2>/dev/null || true; }
-    for _ in $(seq 1 15); do
-        alive "$launcher" || break
-        sleep 1
-    done
-    [ -n "$game_pid" ] && kill -KILL "$game_pid" 2>/dev/null || true
-    [ -n "$launcher" ] && kill -KILL "$launcher" 2>/dev/null || true
-fi
+stop_game
