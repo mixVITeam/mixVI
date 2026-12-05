@@ -1844,6 +1844,108 @@ fn drain_deferred_ids() {
     }
 }
 
+/// One second's GPU waits, and the frames that second ran: the unmappings
+/// that waited (`waits`, of which `drains` drained the whole pipeline), and
+/// every wait for a submission token (`serial_waits`, from anywhere).
+#[derive(Default)]
+struct UnmapWindow {
+    last_frame: Option<u64>,
+    frames: u64,
+    removed: u64,
+    waits: u64,
+    drains: u64,
+    total_ns: u64,
+    max_ns: u64,
+    serial_waits: u64,
+    serial_ns: u64,
+    serial_max_ns: u64,
+}
+
+static UNMAP_WINDOW: Mutex<Option<(std::time::Instant, UnmapWindow)>> = Mutex::new(None);
+
+/// Whether `VICTORY_METAL_UNMAP_STATS=1` counts and times the GPU waits an
+/// unmapping performs: how much of a frame the drain costs is then read off
+/// the `metal unmap waits` lines, one a second.
+fn unmap_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_UNMAP_STATS");
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_UNMAP_STATS=1: the GPU waits an unmapping performs, and every wait for a submission token, are counted and timed"
+            );
+        }
+        on
+    })
+}
+
+/// Counts a `finish_removed` call, waited or not.
+fn note_removed() {
+    let mut window = UNMAP_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    window.get_or_insert_with(|| (std::time::Instant::now(), UnmapWindow::default())).1.removed += 1;
+}
+
+/// Adds one unmapping's wait to the second in progress: `drain` if it waited
+/// for the whole pipeline (`wait_for_gpu`).
+fn note_unmap_wait(waited: std::time::Duration, drain: bool) {
+    let mut window = UNMAP_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let w = &mut window.get_or_insert_with(|| (std::time::Instant::now(), UnmapWindow::default())).1;
+    w.waits += 1;
+    w.drains += u64::from(drain);
+    w.total_ns += waited.as_nanos() as u64;
+    w.max_ns = w.max_ns.max(waited.as_nanos() as u64);
+}
+
+/// Adds one wait for a submission token to the second in progress, whenever
+/// and wherever it was asked for (`wait_for_serial`).
+fn note_serial_wait(waited: std::time::Duration) {
+    let mut window = UNMAP_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let w = &mut window.get_or_insert_with(|| (std::time::Instant::now(), UnmapWindow::default())).1;
+    w.serial_waits += 1;
+    w.serial_ns += waited.as_nanos() as u64;
+    w.serial_max_ns = w.serial_max_ns.max(waited.as_nanos() as u64);
+}
+
+/// Counts the frame (once, on the present thread) and prints the second that
+/// just ended: how often the title paid a GPU wait and how much of a frame it
+/// cost, with the longest single wait.
+fn unmap_stats_frame(frame: u64) {
+    let mut window = UNMAP_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let (since, w) = window.get_or_insert_with(|| (now, UnmapWindow::default()));
+    if w.last_frame != Some(frame) {
+        w.last_frame = Some(frame);
+        w.frames += 1;
+    }
+    let elapsed = now - *since;
+    if elapsed < std::time::Duration::from_secs(1) {
+        return;
+    }
+    let seconds = elapsed.as_secs_f64();
+    let frames = w.frames.max(1) as f64;
+    let (unmap_ms, unmap_max_ms, serial_ms, serial_max_ms) =
+        (w.total_ns as f64 / 1e6, w.max_ns as f64 / 1e6, w.serial_ns as f64 / 1e6, w.serial_max_ns as f64 / 1e6);
+    tracing::info!(
+        frame,
+        seconds = format_args!("{seconds:.2}"),
+        frames = w.frames,
+        fps = format_args!("{:.2}", frames / seconds),
+        removed = w.removed,
+        unmaps = w.waits,
+        drains = w.drains,
+        unmap_ms = format_args!("{unmap_ms:.2}"),
+        unmap_max_ms = format_args!("{unmap_max_ms:.2}"),
+        unmap_ms_per_frame = format_args!("{:.2}", unmap_ms / frames),
+        serial_waits = w.serial_waits,
+        serial_ms = format_args!("{serial_ms:.2}"),
+        serial_max_ms = format_args!("{serial_max_ms:.2}"),
+        "metal unmap waits"
+    );
+    let last = w.last_frame;
+    *since = now;
+    *w = UnmapWindow { last_frame: last, ..UnmapWindow::default() };
+}
+
 /// Record a slow maintenance phase on the present thread when requested.
 pub(super) fn trace_reap<T>(frame: u64, phase: &'static str, run: impl FnOnce() -> T) -> T {
     use std::time::{Duration, Instant};
@@ -1871,6 +1973,9 @@ pub(super) fn trace_reap<T>(frame: u64, phase: &'static str, run: impl FnOnce() 
 /// The sweeps count from the newest present whose work has all finished
 /// and wait when there is none.
 pub(crate) fn reap(frame: u64, last_serial: u64) {
+    if unmap_stats() {
+        unmap_stats_frame(frame);
+    }
     let Some(m) = super::metal() else { return };
     let done = m.completed();
     trace_reap(frame, "deferred ids", drain_deferred_ids);
@@ -2656,12 +2761,26 @@ fn release_uncommitted(frame: u64, candidates: &[super::budget::Candidate]) {
 /// to run there would write over it. Stops early only once the GPU has failed
 /// a command buffer since it began (a queue in an error state may not move).
 fn wait_for_gpu() {
-    wait_for_serial(super::queue::pending_token());
+    if unmap_stats() {
+        let start = std::time::Instant::now();
+        wait_for_serial(super::queue::pending_token());
+        note_unmap_wait(start.elapsed(), true);
+    } else {
+        wait_for_serial(super::queue::pending_token());
+    }
 }
 
 /// Waits until the GPU has finished submission token `token` (with the same
 /// error-state bailout as [`wait_for_gpu`]).
 pub(crate) fn wait_for_serial(token: u64) {
+    let start = unmap_stats().then(std::time::Instant::now);
+    wait_for_serial_until(token);
+    if let Some(start) = start {
+        note_serial_wait(start.elapsed());
+    }
+}
+
+fn wait_for_serial_until(token: u64) {
     let Some(serial) = super::queue::serial_for_token(token) else { return };
     let Some(m) = super::metal() else { return };
     if m.completed() >= serial {
@@ -2727,6 +2846,9 @@ impl Removed {
 }
 
 fn finish_removed(removed: Removed) {
+    if unmap_stats() {
+        note_removed();
+    }
     if !removed.linear_wrap_ids.is_empty() {
         super::texture::evict_linear_wraps(&removed.linear_wrap_ids);
     }
