@@ -15,6 +15,8 @@ import json
 import re
 import sys
 
+import trace_tables
+
 # A node line: a marker column, then the sample count, then the frame. The
 # frame is "name  (in image) + off  [0xADDR]" from the report, "???" when it
 # cannot be resolved, and ends in "[0xADDR]" for the address sampled. `sample`
@@ -46,6 +48,13 @@ def parse(text):
             continue
         if line.startswith("Binary Images:"):
             in_graph, in_images = False, True
+            continue
+        # `sample` follows the graph with its own summary sections
+        # ("Total number in stack (recursive counted multiple, when >=5):");
+        # their lines look like frames but are not under any thread, so reading
+        # past the graph files them under the last thread seen.
+        if line.startswith("Total number in stack"):
+            in_graph = False
             continue
         if in_images:
             found = IMAGE.match(line)
@@ -127,13 +136,27 @@ def attribute(report, module="victory.exe"):
             key = (module, addr - start, symbol)
         elif addr is not None:
             image = image_at(report["images"], addr)
-            key = (f"<{image['image'].lstrip('+')}>" if image else "<translated>", None, symbol)
+            # An address outside every image range is translated code; `sample`
+            # still labels it ("<unknown binary>", "Rosetta JIT"), which is more
+            # than a shared "<translated>" would say.
+            where = image["image"].lstrip("+") if image else (_image_name(frame["name"]) or "translated")
+            key = (f"<{where}>", None, symbol)
         else:
-            key = ("<unknown>", None, symbol)
+            # A frame with no address is one `sample` could not resolve at all;
+            # the only thing left that tells two of them apart is the image it
+            # was read from ("Rosetta Runtime Routines", "<unknown binary>"), and
+            # without it every such leaf in the process merges into one "???".
+            key = (f"<{_image_name(frame['name']) or 'unknown'}>", None, symbol)
         own[key] = own.get(key, 0) + mine
         if any(w in frame["name"] for w in WAITS):
             waiting[key] = waiting.get(key, 0) + mine
     return own, waiting, start
+
+
+def _image_name(name):
+    """The `(in X)` image of a report frame, or \"\"."""
+    found = re.search(r"\(in (?P<image>[^)]*)\)", name)
+    return found.group("image").strip() if found else ""
 
 
 def _symbol(name):
@@ -181,6 +204,68 @@ def per_thread(report, count=20):
         })
     rows.sort(key=lambda t: -t["own"])
     return rows[:count]
+
+
+def leaves(report, count=5):
+    """Where the sampled stacks end, to show an unwinder that stops early.
+
+    A leaf in the title's translated code is a frame no unwinding step could get
+    past. When most samples land on one address, the call graph is measuring the
+    unwinder, not the program, and every per-function share below it is an
+    artefact.
+    """
+    own = {}
+    for frame in report["frames"]:
+        mine = own_samples(frame)
+        if mine and frame["addr"] is not None:
+            own[frame["addr"]] = own.get(frame["addr"], 0) + mine
+    total = sum(own.values()) or 1
+    rows = sorted(own.items(), key=lambda kv: -kv[1])[:count]
+    return {
+        "total": total,
+        "rows": [{"addr": f"0x{addr:x}", "samples": samples, "share": 100.0 * samples / total}
+                 for addr, samples in rows],
+    }
+
+
+def thread_states(trace, tables_dir, count=15):
+    """Per-thread running and non-running time, from Instruments' context switches.
+
+    `sample` cannot answer this for the title: its per-thread totals are the
+    number of sample intervals, and its leaves all land on one translated stub.
+    The scheduler's own events can: each row is one thread's state change, so the
+    time between two consecutive rows is spent in the earlier row's state.
+    """
+    events = trace_tables.load(trace, tables_dir, "context-switch")
+    by_thread = {}
+    for row in events:
+        try:
+            at = int(row.get("time") or 0)
+        except (TypeError, ValueError):
+            continue
+        by_thread.setdefault(row.get("thread") or "?", []).append((at, row.get("event") or ""))
+    if not by_thread:
+        return {"rows": [], "traced_s": 0.0, "threads": 0}
+    end = max(at for rows in by_thread.values() for at, _ in rows)
+    start = min(at for rows in by_thread.values() for at, _ in rows)
+    out = []
+    for name, rows in by_thread.items():
+        rows.sort()
+        running = non_running = 0
+        for index, (at, state) in enumerate(rows):
+            nxt = rows[index + 1][0] if index + 1 < len(rows) else end
+            spent = max(nxt - at, 0)
+            if state == "Running":
+                running += spent
+            else:
+                non_running += spent
+        out.append({
+            "name": name,
+            "running_s": running / 1e9,
+            "non_running_s": non_running / 1e9,
+        })
+    out.sort(key=lambda row: -row["running_s"])
+    return {"rows": out[:count], "traced_s": (end - start) / 1e9, "threads": len(by_thread)}
 
 
 def main(argv):

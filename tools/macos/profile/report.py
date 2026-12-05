@@ -57,11 +57,13 @@ def number(mapping, name):
         return 0.0
 
 
-def frame_budget(lines):
+def frame_budget(lines, limit=0):
     """Means of the game's per-five-second frame summary over the window."""
     summaries = [fields(text) for text in lines if "metal frame summary" in text]
     if not summaries:
         return {}
+    if limit and len(summaries) > limit:
+        summaries = summaries[-limit:]
     mean = {}
     for name in SUMMARY_FIELDS:
         values = [number(summary, name) for summary in summaries if name in summary]
@@ -175,15 +177,48 @@ def gpu_section(args, window):
     hint = int(number(window, "frames_counted"))
     result = gpu_report.summarize(args.trace, os.path.join(args.dir, "tables"), hint)
     identities = labels(window, args.log)
+    window_seconds = max(args.window_end - args.window_start, 1)
+    covered = result["buffer_seconds"]
     parts = []
-    parts.append(f"Traced frames: {result['frames']} (Instruments saw "
-                 f"{result['frames_from_trace']} presents/command-buffer frames). "
-                 f"GPU work summed over the window: {result['gpu_ms_per_frame_total']:.1f} ms per frame; "
-                 f"CPU encode time: {result['encode_ms_per_frame_total']:.1f} ms per frame; "
-                 f"{result['encoders']} encoders, {result['intervals']} GPU intervals.\n")
+    parts.append(f"{result['encoders']} encoders and {result['intervals']} GPU intervals were "
+                 f"recorded, over {covered:.1f} s of the window's {window_seconds} s.\n")
+    if covered and covered < 0.5 * window_seconds:
+        # Instruments keeps GPU and scheduler data in a ring buffer, so a long
+        # window keeps only its tail. Dividing those totals by the whole window's
+        # frame count would understate the GPU by the ratio of the two spans.
+        parts.append(f"Instruments kept only the last {covered:.1f} s of GPU data for a "
+                     f"{window_seconds} s window, so GPU time is reported as totals over that "
+                     f"span, not per frame. Shorten `--window ...:<seconds>` to make the two agree.\n")
+    else:
+        parts.append(f"GPU work over the window: {result['gpu_ms_per_frame_total']:.1f} ms per frame; "
+                     f"CPU encode time: {result['encode_ms_per_frame_total']:.1f} ms per frame.\n")
     if result["presents"] == 0:
-        parts.append("Instruments assigned no frame numbers to this run's command buffers, so the "
-                     "per-frame columns divide by the game's own frame counter.\n")
+        parts.append("Instruments assigned no frame numbers to this run's command buffers.\n")
+    if result["encoders"] == 0:
+        # No encoder rows at all means the Metal API layer never attached to the
+        # title: it is an x86_64 Wine process under Rosetta, and Instruments
+        # instruments Metal above that layer, so `setLabel` never reaches the
+        # trace. Per *pass* attribution is therefore unavailable, while the GPU
+        # driver's own intervals still name each command buffer.
+        parts.append("**No per-pass split: the Metal API layer does not attach to a Wine/Rosetta "
+                     "process.** `metal-application-encoders-list` came back empty, so the encoder "
+                     "labels the bridge sets under `VICTORY_METAL_PROFILE_LABELS=1` never reach the "
+                     "trace (the only labels in it are the compositor's). The GPU driver's intervals "
+                     "still carry a command-buffer id, so the table below is per command buffer.\n")
+        buffers = result.get("buffers", [])
+        if buffers:
+            parts.append(f"{result['buffer_count']} command buffers did GPU work, "
+                         f"{result['buffer_ms_total']:.0f} ms of GPU time in total over the "
+                         f"{result['buffer_seconds']:.1f} s the GPU table covers, largest "
+                         f"{result['buffer_ms_largest']:.2f} ms. The top {len(buffers)}:\n")
+            parts.append(table(
+                ["command buffer", "at s", "GPU ms", "intervals", "encoders"],
+                [[f"`{row['id']}`", f"{row['seconds']:.2f}", f"{row['gpu_ms']:.2f}",
+                  row["intervals"], row["encoders"]] for row in buffers],
+            ))
+            with open(os.path.join(args.dir, "gpu.json"), "w") as handle:
+                json.dump({"summary": result, "identities": identities}, handle, indent=1)
+            return "\n".join(parts) + "\n"
     rows = []
     for row in result["labels"][:20]:
         stages = identities.get(row["label"][1:], []) if row["label"][:1] in "cr" else []
@@ -236,22 +271,50 @@ def cpu_section(args):
             row["waiting"] or "-",
         ])
     parts.append(table(["own %", "samples", "address", "function", "in a wait"], rows))
+    ended = cpu_report.leaves(report)
+    top_leaf = ended["rows"][0] if ended["rows"] else None
+    if top_leaf and top_leaf["share"] > 50:
+        parts.append(f"\n**Where the stacks end: {top_leaf['share']:.0f}% of all own samples "
+                     f"({top_leaf['samples']} of {ended['total']}) are at one address, "
+                     f"`{top_leaf['addr']}`, in translated code.** The unwinder stops there for every "
+                     f"thread, so the per-function shares above describe Wine and the system libraries "
+                     f"that resolve, not the title. Treat them as a floor on the runtime's own cost and "
+                     f"read the frame budget for anything else.\n")
+    states = cpu_report.thread_states(args.trace, os.path.join(args.dir, "tables"))
+    if states["rows"]:
+        covered = states["traced_s"]
+        window_s = max(args.window_end - args.window_start, 1)
+        parts.append(f"\nPer-thread time from the kernel's own context switches "
+                     f"(`context-switch`, which needs no unwinding so Rosetta is no obstacle): "
+                     f"{states['threads']} threads, covering {covered:.1f} s of the window's "
+                     f"{window_s} s — Instruments keeps a ring buffer, so only the tail of a window "
+                     f"survives.\n")
+        parts.append(table(
+            ["running s", "not running s", "thread"],
+            [[f"{row['running_s']:.2f}", f"{row['non_running_s']:.2f}", row["name"][:110]]
+             for row in states["rows"]],
+        ))
     threads = cpu_report.per_thread(report, 20)
-    parts.append("\n" + table(
+    parts.append("\n`sample`'s own per-thread totals, for contrast — every thread shows the same "
+                 "count, which is the number of sampling intervals, so this table measures presence, "
+                 "not work:\n")
+    parts.append(table(
         ["own samples", "total samples", "thread"],
-        [[row["own"], row["total"], row["name"][:90]] for row in threads],
+        [[row["own"], row["total"], row["name"][:90]] for row in threads[:8]],
     ))
     with open(os.path.join(args.dir, "cpu.json"), "w") as handle:
-        json.dump({"top": top, "threads": threads}, handle, indent=1)
+        json.dump({"top": top, "threads": threads, "leaves": ended, "states": states}, handle, indent=1)
     return "\n".join(parts) + "\n"
 
 
 def build(args):
     window = read_log(args.log, args.offset_start, args.offset_end)
-    before = read_log(args.log, max(args.offset_start - 400_000, 0), args.offset_start)[-600:]
+    before = read_log(args.log, max(args.offset_start - 400_000, 0), args.offset_start)
     budget = frame_budget(window)
     bridge = bridge_lines(window)
-    earlier = frame_budget(before)
+    # The last twelve five-second lines before the window: the frame cost without
+    # the profiler attached, which is what any change has to be judged against.
+    earlier = frame_budget(before, limit=12)
     parts = []
     parts.append(f"# MIXVI profile {os.path.basename(args.report).replace('profile-', '').replace('.md', '')}\n")
     parts.append(f"- commit `{args.commit}`, window `{args.window_spec}` from the {args.anchor} "
@@ -269,14 +332,20 @@ def build(args):
     parts.append("## The frame budget (the game's own line)\n")
     if budget:
         parts.append(table(
-            ["field", "ms per frame"],
-            [[name, f"{budget[name]:.2f}"] for name in
-             ("frame_ms", "gpu_ms", "upload_ms", "sync_ms", "pump_ms", "encode_ms", "reap_ms",
-              "complete_ms", "present_ms") if name in budget],
+            ["field", "in the window", "the 60 s before"],
+            [[name, f"{budget[name]:.2f}", f"{earlier[name]:.2f}" if name in earlier else "-"]
+             for name in
+             ("frame_ms", "fps", "gpu_ms", "upload_ms", "sync_ms", "pump_ms", "encode_ms",
+              "reap_ms", "complete_ms", "present_ms") if name in budget or name in earlier],
         ))
         parts.append("\n`gpu_ms` sums the command buffers' own GPU intervals, so overlapping work counts "
                      "twice; `encode_ms` is CPU time spent encoding. `frame_ms - gpu_ms` is what the title "
                      "spends outside the GPU.\n")
+        if earlier.get("frame_ms") and budget.get("frame_ms") > 2 * earlier["frame_ms"]:
+            parts.append(f"\n**The window is not a budget: attaching the profiler stalls single frames "
+                         f"({budget['frame_ms']:.0f} ms a frame in the window against "
+                         f"{earlier['frame_ms']:.1f} ms immediately before it). Read the second column for "
+                         f"what a frame actually costs, and the first for what the window's GPU work was.**\n")
     else:
         parts.append("No `metal frame summary` line landed inside the window.\n")
     if bridge:
@@ -306,13 +375,19 @@ def build(args):
     parts.append(
         "- `Metal System Trace` records no data on this macOS 27.3 / Xcode 27.2 host (its bundle holds "
         "only run issues), so the GPU section comes from the `Game Performance` template's "
-        "`metal-gpu-intervals` joined to `metal-application-encoders-list`.\n"
+        "`metal-gpu-intervals`.\n"
+        "- The Metal API layer does not instrument the title (an x86_64 Wine process under Rosetta), "
+        "so `metal-application-encoders-list` is empty and with it the encoder labels, the "
+        "command-buffer labels and the frame assignment. GPU time is attributed to a *command buffer*, "
+        "never to a pass or a shader.\n"
         "- `MTLCounterSampleBuffer` timestamps are unavailable for encoder boundaries on this M5 Pro "
         "(`supportsCounterSampling:AtEncoderBoundary` is false, and `sampleCountersInBuffer` on a "
-        "compute encoder asserts), so per-encoder GPU timestamps come from the trace, not the API.\n"
-        "- CPU frames inside `victory.exe` are named through `tools/macos/symbolize-profile.sh`; frames "
-        "in the title's own image and in Rosetta's translated region stay `???`, so their samples show "
-        "as an unnamed share.\n"
+        "compute encoder asserts), so per-encoder GPU timestamps cannot come from the API either.\n"
+        "- `sample` unwinds into the translated region and stops: in this run most own samples land on "
+        "a single address, so the title's own functions never appear. The kernel's `context-switch` "
+        "events still say which thread ran and for how long.\n"
+        "- Attaching either tool stalls the title: frames of 1.8 s and 11.6 s appear in the window in "
+        "which `xctrace` attached, so a window's `frame_ms` is not a frame cost.\n"
     )
     with open(args.report, "w") as handle:
         handle.write("\n".join(parts))
