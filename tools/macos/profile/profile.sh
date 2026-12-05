@@ -17,6 +17,8 @@
 #     --name <text>     a label for the reports' file names
 #     --no-trace        skip Instruments (the GPU sections then say so): the CPU
 #                       side and the game's own frame lines still land in the report
+#     --no-sample       skip `sample` too, so a window measures the title with no
+#                       tool attached at all (what a window costs to watch)
 #
 # Each window is the whole Instruments attachment, so <seconds> is how long the GPU
 # is watched; `sample` covers the first 20 s of it. A window's own log lines are
@@ -38,6 +40,7 @@ attach=""
 anchor="launch"
 name=""
 trace_on=1
+sample_on=1
 window_start=""
 seconds=""
 windows=()
@@ -54,6 +57,7 @@ while [ $# -gt 0 ]; do
         --name) name=$2; shift 2 ;;
         --window) windows+=("$2"); shift 2 ;;
         --no-trace) trace_on=0; shift ;;
+        --no-sample) sample_on=0; shift ;;
         -h|--help) usage ;;
         *) if [ -z "$window_start" ]; then window_start=$1; shift
            elif [ -z "$seconds" ]; then seconds=$1; shift
@@ -180,14 +184,22 @@ for spec in $sorted; do
             --attach "$game_pid" --time-limit "${secs}s" --output "$wdir/game.trace" \
             > "$wdir/xctrace.log" 2>&1 &
         trace_pid=$!
+    fi
+    if [ "$sample_on" = 1 ]; then
         sample "$game_pid" "$sample_seconds" -file "$wdir/game.sample.txt" > /dev/null 2>&1 ||
             say "sample failed; the CPU section will be empty"
+    fi
+    if [ "$trace_on" = 1 ]; then
         for _ in $(seq 1 $(( secs + 60 ))); do
             alive "$trace_pid" || break
             sleep 1
         done
         alive "$trace_pid" && kill -TERM "$trace_pid" 2>/dev/null || true
         wait "$trace_pid" 2>/dev/null || true
+    elif [ "$sample_on" != 1 ]; then
+        # Nothing is watching this window: still cover the same seconds, so the
+        # log slice it reports is the stretch of gameplay asked for.
+        sleep "$secs"
     fi
     end_offset=$(wc -c < "$log" | tr -d ' ')
     window_end_epoch=$(date +%s)
