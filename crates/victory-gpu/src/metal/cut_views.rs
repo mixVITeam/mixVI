@@ -9,6 +9,7 @@
 //! covered it. Off by default: a cut costs one mutex lock, and only an A/B
 //! between two binaries wants that.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -17,9 +18,14 @@ use std::time::Instant;
 #[derive(Default)]
 struct Counters {
     cuts: u64,
-    woken: u64,
+    /// Pages a cut view waits on, so a wake can be attributed to a cut rather
+    /// than to any other slot that missed a page.
+    cut_pages: HashSet<u64>,
+    woken_cut: u64,
+    woken_other: u64,
     cuts_total: u64,
-    woken_total: u64,
+    woken_cut_total: u64,
+    woken_other_total: u64,
     cuts_on_pool: u64,
     /// The largest cut views of this window: `(address, size, left)`.
     largest: Vec<(u64, u64, u64)>,
@@ -47,8 +53,9 @@ fn seconds() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
-/// A slot's view of `size` bytes at `address` was cut short at `left`.
-pub(crate) fn note_cut(address: u64, size: u64, left: u64) {
+/// A slot's view of `size` bytes at `address` was cut short at `left`, and
+/// waits on `wait_va` (0 when the cut view has nothing to wait on).
+pub(crate) fn note_cut(address: u64, size: u64, left: u64, wait_va: u64) {
     if !on() {
         return;
     }
@@ -63,6 +70,9 @@ pub(crate) fn note_cut(address: u64, size: u64, left: u64) {
     {
         counters.cuts_on_pool += 1;
     }
+    if wait_va != 0 {
+        counters.cut_pages.insert(wait_va >> 16);
+    }
     counters.largest.push((address, size, left));
     counters.largest.sort_unstable_by(|a, b| b.1.cmp(&a.1));
     counters.largest.truncate(4);
@@ -71,15 +81,24 @@ pub(crate) fn note_cut(address: u64, size: u64, left: u64) {
     }
 }
 
-/// `slots` slots waiting on a page whose wrap has just arrived are re-mirrored.
-pub(crate) fn note_woken(slots: usize) {
-    if !on() || slots == 0 {
+/// `pages` had their wrap arrive: the slots waiting on them are re-mirrored.
+/// A page a cut view waits on is a cut that the fix repaired; any other is a
+/// slot that missed its page for a reason outside this counter.
+pub(crate) fn note_woken_pages(pages: &[u64]) {
+    if !on() || pages.is_empty() {
         return;
     }
     let mut guard = COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     let counters = guard.get_or_insert_with(Counters::default);
-    counters.woken += slots as u64;
-    counters.woken_total += slots as u64;
+    for &page in pages {
+        if counters.cut_pages.contains(&page) {
+            counters.woken_cut += 1;
+            counters.woken_cut_total += 1;
+        } else {
+            counters.woken_other += 1;
+            counters.woken_other_total += 1;
+        }
+    }
 }
 
 /// The pre-skin pool the packed skinning shader writes: what a cut of it costs.
@@ -98,15 +117,20 @@ pub(crate) fn note_preskin_pool(base: u64, size: u64) {
 fn flush(counters: &mut Counters, now: u64) {
     let window = now / 5;
     WINDOWS.store(window, Ordering::Relaxed);
-    if counters.cuts == 0 && counters.woken == 0 {
-        return;
+    if counters.cuts == 0 && counters.woken_cut == 0 && counters.woken_other == 0 {
+        if counters.cuts_total == 0 {
+            return;
+        }
     }
     tracing::info!(
         window,
         cuts = counters.cuts,
-        woken = counters.woken,
+        cut_pages = counters.cut_pages.len(),
+        woken_cut = counters.woken_cut,
+        woken_other = counters.woken_other,
         cuts_total = counters.cuts_total,
-        woken_total = counters.woken_total,
+        woken_cut_total = counters.woken_cut_total,
+        woken_other_total = counters.woken_other_total,
         cuts_on_pool = counters.cuts_on_pool,
         pool = ?counters.pool.map(|(base, len)| (format!("{base:#x}"), len)),
         largest = ?counters.largest.iter()
@@ -115,6 +139,7 @@ fn flush(counters: &mut Counters, now: u64) {
         "metal cut views in the last 5 s"
     );
     counters.cuts = 0;
-    counters.woken = 0;
+    counters.woken_cut = 0;
+    counters.woken_other = 0;
     counters.largest.clear();
 }

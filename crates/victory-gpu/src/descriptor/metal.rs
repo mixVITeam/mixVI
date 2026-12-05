@@ -1577,7 +1577,7 @@ pub(crate) fn wraps_arrived(at: u64, len: u64) {
     if woken.is_empty() {
         return;
     }
-    crate::metal::cut_views::note_woken(woken.len());
+    crate::metal::cut_views::note_woken_pages(&pages);
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
@@ -2259,7 +2259,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
                 // Cut short: re-mirror this slot when the rest arrives.
                 // From macbox-gdk cd4a2e5d14.
                 meta.missed_va = cut_waits_on(at + offset, size);
-                crate::metal::cut_views::note_cut(at + offset, size, p.left as u64);
+                crate::metal::cut_views::note_cut(at + offset, size, p.left as u64, meta.missed_va);
             }
             Entry { gpu: p.gpu, view: 0, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) }
         }
@@ -2719,7 +2719,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
                 // Cut short: re-mirror this slot when the rest arrives, as the
                 // typed path does. From macbox-gdk cd4a2e5d14.
                 meta.missed_va = cut_waits_on(address, size);
-                crate::metal::cut_views::note_cut(address, size, p.left as u64);
+                crate::metal::cut_views::note_cut(address, size, p.left as u64, meta.missed_va);
             }
             Entry { gpu: p.gpu, view, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) }
         }
