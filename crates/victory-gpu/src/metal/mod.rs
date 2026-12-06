@@ -835,6 +835,9 @@ impl Metal {
             let (depth_twins, depth_twins_bytes) = texture::depth_twins();
             let tc = texcache::stats();
             let targets_deferred_slots = crate::descriptor::metal::deferred_target_slots();
+            // mac: slots a draw found without a new picture - the one it kept
+            // (`VICTORY_METAL_KEEP_STALE`) or a 1x1 stand-in over zeros.
+            let (slots_kept_stale, slots_stood_in) = crate::descriptor::metal::stale_stats();
             let set = self.residency();
             let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
@@ -932,6 +935,8 @@ impl Metal {
                 targets_deduped,
                 targets_deferred,
                 targets_deferred_slots,
+                slots_kept_stale,
+                slots_stood_in,
                 targets_forgotten,
                 device_mib = set.allocated >> 20,
                 device_budget_mib = device_budget >> 20,
