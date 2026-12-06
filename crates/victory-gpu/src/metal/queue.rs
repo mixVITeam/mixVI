@@ -699,6 +699,24 @@ static PUMP_NS: AtomicU64 = AtomicU64::new(0);
 static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Command buffers committed to Metal's one queue, and the segments they
+/// encoded, since the last frame summary: the frame line's buffers a frame and
+/// segments a buffer, with and without `VICTORY_METAL_MERGE_BUFFERS`.
+static BUFFERS: AtomicU64 = AtomicU64::new(0);
+static BUFFER_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// [`BUFFERS`] and [`BUFFER_SEGMENTS`], cleared when `clear`.
+pub(super) fn buffer_counts(clear: bool) -> (u64, u64) {
+    let count = |counter: &AtomicU64| {
+        if clear {
+            counter.swap(0, Ordering::Relaxed)
+        } else {
+            counter.load(Ordering::Relaxed)
+        }
+    };
+    (count(&BUFFERS), count(&BUFFER_SEGMENTS))
+}
+
 /// Upload, completion, heap sync, queue pump, encode and reap CPU time
 /// accumulated since the last summary.
 pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
@@ -933,6 +951,10 @@ fn workers() {
                                 None
                             }
                         };
+                        if serial.is_some() {
+                            BUFFERS.fetch_add(1, Ordering::Relaxed);
+                            BUFFER_SEGMENTS.fetch_add(owed.segments.len() as u64, Ordering::Relaxed);
+                        }
                         let mut owed = owed;
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -954,6 +976,9 @@ fn workers() {
                         let enc_t0 = std::time::Instant::now();
                         let res = m.submit(&mut stream);
                         ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        if res.is_ok() {
+                            BUFFERS.fetch_add(1, Ordering::Relaxed);
+                        }
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {

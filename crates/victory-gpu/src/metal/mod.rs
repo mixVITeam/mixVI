@@ -823,6 +823,11 @@ impl Metal {
             let pump_ms = pump_ns as f64 / 1e6 / frames;
             let encode_ms = encode_ns as f64 / 1e6 / frames;
             let reap_ms = reap_ns as f64 / 1e6 / frames;
+            // Command buffers the submit worker committed, and the segments they
+            // encoded: the A/B row for `VICTORY_METAL_MERGE_BUFFERS`.
+            let (buffers, buffer_segments) = queue::buffer_counts(true);
+            let buffers_per_frame = buffers as f64 / frames;
+            let segments_per_buffer = buffer_segments as f64 / buffers.max(1) as f64;
             let (bytes, wraps, ..) = memory::counts();
             let (managed, taken, taken_mib, back_in) = budget::counts();
             let (textures_live, textures_unused, textures_out) = texture::cache_bytes();
@@ -868,6 +873,8 @@ impl Metal {
                 sync_ms = format_args!("{sync_ms:.1}"),
                 pump_ms = format_args!("{pump_ms:.1}"),
                 encode_ms = format_args!("{encode_ms:.1}"),
+                buffers = format_args!("{buffers_per_frame:.1}"),
+                segs_per_buffer = format_args!("{segments_per_buffer:.0}"),
                 reap_ms = format_args!("{reap_ms:.1}"),
                 complete_ms = format_args!("{complete_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
