@@ -1792,19 +1792,6 @@ pub(crate) fn audit_textures() -> [u64; 5] {
     out
 }
 
-/// [`MetalHeap::requeue_texture`] on every live heap. Not while this thread
-/// holds a stripe (its caller runs between a sync and the uploads).
-pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
-    if STRIPES_HELD.with(|c| c.get()) != 0 {
-        return 0;
-    }
-    let heaps: Vec<Arc<MetalHeap>> = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
-    };
-    heaps.iter().map(|h| h.requeue_texture(t)).sum()
-}
-
 thread_local! {
     /// How many `slot_locks` stripes this thread holds while it resolves
     /// entries (`texture_of` can replace a texture mid-write).
@@ -1840,16 +1827,20 @@ impl Drop for StripeHeld {
             for (t, requeue) in pending {
                 strip_texture_requeue(&t, requeue);
             }
+            let requeues = std::mem::take(&mut *PENDING_REQUEUES.lock().unwrap_or_else(|e| e.into_inner()));
+            for t in requeues {
+                requeue_texture(&t);
+            }
         }
     }
 }
 
 /// Like [`strip_texture`], optionally re-queueing stripped slots so the next
 /// `sync_forgotten` immediately re-mirrors them onto a replacement texture.
-pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>, requeue: bool) {
+pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>, requeue: bool) -> usize {
     if STRIPES_HELD.with(|c| c.get()) != 0 {
         PENDING_STRIPS.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), requeue));
-        return;
+        return 0;
     }
     let heaps: Vec<Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1867,7 +1858,32 @@ pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>
             "metal textures: a freed texture left its slots to be made again"
         );
     }
+    slots
 }
+
+/// Like [`strip_texture_requeue`] without emptying the slots: every slot that
+/// names `t` is marked to be made again (`requeue_texture`), so the frame
+/// between a texture's replacement and its re-mirror draws `t`'s picture
+/// instead of a 1x1 stand-in.
+pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
+    if STRIPES_HELD.with(|c| c.get()) != 0 {
+        PENDING_REQUEUES.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+        return 0;
+    }
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
+    };
+    let mut slots = 0usize;
+    for heap in &heaps {
+        slots += heap.requeue_texture(t);
+    }
+    slots
+}
+
+/// Textures whose slots [`requeue_texture`] was asked for while the callers
+/// held a slot stripe.
+static PENDING_REQUEUES: Mutex<Vec<Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(Vec::new());
 
 /// Sharded by wrap instance id: the `(twin, chunk)` 1,024-slot chunks that
 /// contain slots made from that wrap (`forget_uses` scans each chunk's

@@ -37,6 +37,13 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_LARP_MIPS").as_deref() == Ok("1"))
 }
 
+/// Whether a replaced handle's slots keep the old picture until the next
+/// `sync_forgotten` swaps in the new one (`VICTORY_LARP_MIPS_LINGER=1`).
+pub(crate) fn linger() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LARP_MIPS_LINGER").as_deref() == Ok("1"))
+}
+
 struct Handle {
     desc: ResourceDesc,
     /// None where the console layout of the description is not known: the
@@ -178,7 +185,15 @@ fn retire(old: Arc<MetalTexture>, replaced: bool) {
     // they had nothing to show in between (hair gone for a moment at a
     // handle's hand-over, 6 December). The slots hold their own reference.
     if replaced {
-        crate::descriptor::metal::strip_texture_requeue(&old, true);
+        // Emptying them leaves a 1x1 stand-in over zeros until the next
+        // `sync_forgotten`, and the frame recorded between the two samples it:
+        // a changed character's face, hair or clothes drawn black
+        // (`VICTORY_LARP_MIPS_LINGER` keeps the old picture there instead).
+        if linger() {
+            LINGERED.fetch_add(crate::descriptor::metal::requeue_texture(&old) as u64, Ordering::Relaxed);
+        } else {
+            STRIPPED.fetch_add(crate::descriptor::metal::strip_texture_requeue(&old, true) as u64, Ordering::Relaxed);
+        }
     }
     let bytes = old.footprint_bytes();
     let _ = super::texture::EXTERNAL_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |b| Some(b.saturating_sub(bytes)));
@@ -197,6 +212,10 @@ const DRAIN_BYTES: u64 = 256 << 20;
 
 static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUPERSEDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Slots emptied to a 1x1 stand-in by a handle's replacement, and slots left
+/// showing the old picture instead (`VICTORY_LARP_MIPS_LINGER`).
+static STRIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LINGERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Makes and uploads the textures of the changes complete since the last
 /// call, into `stream`, up to [`DRAIN_BYTES`]; the handles show them from now
@@ -313,6 +332,8 @@ fn report(s: &State) {
         read_buffers = s.mips.open_buffers(),
         textures_made = MADE.load(Ordering::Relaxed),
         superseded = SUPERSEDED.load(Ordering::Relaxed),
+        slots_stripped = STRIPPED.swap(0, Ordering::Relaxed),
+        slots_lingered = LINGERED.swap(0, Ordering::Relaxed),
         texture_mib = super::texture::EXTERNAL_BYTES.load(Ordering::Relaxed) >> 20,
         staging_mib,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
