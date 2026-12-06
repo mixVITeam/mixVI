@@ -7700,7 +7700,7 @@ impl<'a> Lower<'a> {
                     .first()
                     .is_some_and(|w| self.x.st.restored.contains_key(&w.1)) =>
             {
-                let a = self.i32_of(self.x.st.restored[&inst.writes[0].1])?;
+                let a = self.i32_of(self.x.st.restored[&inst.writes[0].1].0)?;
                 int(self, a)
             }
             "v_writelane_b32"

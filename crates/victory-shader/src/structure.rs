@@ -518,8 +518,9 @@ pub struct Structured {
     /// ballot there gives the mask as data.
     pub active: Set<Value>,
     /// `v_readlane_b32` results of a constant lane: the SGPR value that
-    /// `v_writelane_b32` spilled to that lane, the same along every path.
-    pub restored: Map<Value, Value>,
+    /// `v_writelane_b32` spilled to that lane, and the block that spill is
+    /// in, the same along every path.
+    pub restored: Map<Value, (Value, usize)>,
     /// A pixel's discards, by block and instruction: the lanes (EXEC there)
     /// the instruction takes out of the live mask, which here stay in it.
     pub discards: Map<(usize, usize), Bool>,
@@ -621,7 +622,7 @@ struct Lanes<'a> {
     /// See [`Structured::active`].
     active: Set<Value>,
     /// See [`Structured::restored`].
-    restored: Map<Value, Value>,
+    restored: Map<Value, (Value, usize)>,
     /// A pixel's discards (see [`Structured::discards`]) by block and
     /// instruction.
     kills: HashSet<(usize, usize)>,
@@ -748,8 +749,14 @@ impl<'a> Lanes<'a> {
     }
 
     /// What lane `lane` of VGPR value `v` holds when `v_writelane_b32` put
-    /// an SGPR there: `Ok(None)` for a phi in `seen` (being resolved).
-    fn spilled(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Value>, ()> {
+    /// an SGPR there, and the block of that `v_writelane_b32`: `Ok(None)`
+    /// for a phi in `seen` (being resolved).
+    fn spilled(
+        &self,
+        v: Value,
+        lane: u32,
+        seen: &mut Vec<Value>,
+    ) -> Result<Option<(Value, usize)>, ()> {
         if let Some(&(b, i)) = self.phis.get(&v) {
             if seen.contains(&v) {
                 return Ok(None);
@@ -782,7 +789,7 @@ impl<'a> Lanes<'a> {
         }
         match *value {
             Operand::Scalar { code, .. } if code != NULL => {
-                inst.read(Reg::S(code)).map(Some).ok_or(())
+                inst.read(Reg::S(code)).map(|s| Some((s, b))).ok_or(())
             }
             _ => Err(()),
         }
@@ -1132,8 +1139,8 @@ impl<'a> Lanes<'a> {
         }
         let p = self.p;
         let restored = (
-            self.restored.get(&k.0).copied(),
-            self.restored.get(&k.1).copied(),
+            self.restored.get(&k.0).map(|&(s, _)| s),
+            self.restored.get(&k.1).map(|&(s, _)| s),
         );
         let (m, derived) = match (self.join(k), restored) {
             (Some(join), _) => join,
@@ -1852,7 +1859,7 @@ mod tests {
         let insts = &p.blocks[0].insts;
         let saved = insts[1].write(Reg::S(0)).unwrap();
         let restored = insts[3].write(Reg::S(5)).unwrap();
-        assert_eq!(s.restored.get(&restored), Some(&saved));
+        assert_eq!(s.restored.get(&restored), Some(&(saved, 0)));
         // Skipped exactly where the compare fails, as without the spill.
         let LaneExit::Branch { when, .. } = s.exits[0] else {
             panic!("{:?}", s.exits)
@@ -1913,7 +1920,8 @@ mod tests {
             Some((Atom::Phi(phi.value), Bool::FALSE, Bool::TRUE))
         );
         let back = phi.args[1];
-        assert_eq!(s.restored.get(&back), Some(&phi.value));
+        // (the spill, `v_writelane_b32 v5, s2, 0`, is in block 1)
+        assert_eq!(s.restored.get(&back), Some(&(phi.value, 1)));
         assert!(!s.masks.contains_key(&back) && !s.other.contains_key(&back));
         assert_eq!(s.joined.get(&back), Some(&own));
         assert_eq!(s.joined.len(), 1);

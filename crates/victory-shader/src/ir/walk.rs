@@ -123,7 +123,15 @@ fn far_jump_to_end(p: &Program, b: usize) -> bool {
 /// restores from `restored`, and uniform `Phi`s) to a canonical defining
 /// `Value`, so `skip` recognizes a scalar saved before a skipped region and
 /// restored inside it via copies, VGPR spill/restore, or trivial phis.
-fn scalar_origins(p: &Program, restored: &crate::structure::Map<Value, Value>) -> Vec<Value> {
+///
+/// A restore is left out where its `v_writelane_b32` is in a block `inside`
+/// holds: the restore is what a lane gets that ran the spill, and a lane
+/// that goes round the region never did.
+fn scalar_origins(
+    p: &Program,
+    restored: &crate::structure::Map<Value, (Value, usize)>,
+    inside: Option<&[bool]>,
+) -> Vec<Value> {
     enum Def {
         Copy(Value),
         Phi(Vec<Value>),
@@ -163,8 +171,9 @@ fn scalar_origins(p: &Program, restored: &crate::structure::Map<Value, Value>) -
             }
         }
     }
-    for (&dst, &src) in restored {
-        if (dst.0 as usize) < max_v {
+    for (&dst, &(src, spilled_in)) in restored {
+        let spilled_inside = inside.is_some_and(|i| i.get(spilled_in).copied().unwrap_or(false));
+        if (dst.0 as usize) < max_v && !spilled_inside {
             defs[dst.0 as usize] = Def::Copy(src);
         }
     }
@@ -217,7 +226,12 @@ fn scalar_origins(p: &Program, restored: &crate::structure::Map<Value, Value>) -
 /// The skip block `b` ends in, if it is one that can be left out (the
 /// module notes): where the code goes on, the region, and the region's join
 /// (none for an early-out).
-fn skip(p: &Program, b: usize, origins: &[Value]) -> Option<(usize, Vec<bool>, Option<usize>)> {
+fn skip(
+    p: &Program,
+    b: usize,
+    origins: &[Value],
+    restored: Option<&crate::structure::Map<Value, (Value, usize)>>,
+) -> Option<(usize, Vec<bool>, Option<usize>)> {
     let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
         return None;
     };
@@ -258,8 +272,17 @@ fn skip(p: &Program, b: usize, origins: &[Value]) -> Option<(usize, Vec<bool>, O
         return None;
     }
     // The join merges no scalar the region changed (following `s_mov` copies
-    // and trivial phis via `origins`).
+    // and trivial phis via `origins`, and the spill restores that hold for a
+    // lane that went round).
     let join = &p.blocks[j];
+    let local;
+    let origins = match restored {
+        Some(m) if m.values().any(|&(_, at)| inside[at]) => {
+            local = scalar_origins(p, m, Some(&inside));
+            &local[..]
+        }
+        _ => origins,
+    };
     let canon = |v: Value| origins.get(v.0 as usize).copied().unwrap_or(v);
     for phi in &join.phis {
         let scalar = match phi.reg {
@@ -292,14 +315,16 @@ pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>
 pub(crate) fn walked_with_restored(
     p: &Program,
     wanted: &[bool],
-    restored: Option<&crate::structure::Map<Value, Value>>,
+    restored: Option<&crate::structure::Map<Value, (Value, usize)>>,
 ) -> Option<(Program, Vec<Skip>)> {
     let n = p.blocks.len();
-    let origins = restored.map(|map| scalar_origins(p, map)).unwrap_or_default();
+    let origins = restored
+        .map(|map| scalar_origins(p, map, None))
+        .unwrap_or_default();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
     for (b, block) in blocks.iter_mut().enumerate() {
-        if let Some((next, inside, join)) = skip(p, b, &origins)
+        if let Some((next, inside, join)) = skip(p, b, &origins, restored)
             && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
         {
             // (the branch instruction stays until its EXEC has its new name)
@@ -612,5 +637,76 @@ mod tests {
         assert_eq!(skips.len(), 1, "{q:?}");
         assert_eq!(skips[0].at, 1);
         assert!(matches!(q.blocks[0].exit, Exit::Branch { .. }));
+    }
+
+    /// `v_writelane_b32 v5, s4, 0` and `v_readlane_b32 s4, v5, 0`, and
+    /// `s_bcnt1_i32_b64 s4, vcc`: the spill to a VGPR lane, its read back, and
+    /// the clobber between them.
+    const WRITELANE_S4: [u32; 2] = [0xD761_0005, 0x0001_0004];
+    const READLANE_S4: [u32; 2] = [0xD760_0004, 0x0001_0105];
+    const COUNT_S4: u32 = 0xBE84_106A;
+    /// `v_mov_b32 v2, s4`: the scalar read after the join.
+    const V2_IS_S4: u32 = 0x7E04_0204;
+
+    /// An `if` that spills `s4` to a VGPR lane, clobbers it and reads it back,
+    /// the spill itself in the body: the read back is what a lane that ran the
+    /// body gets, and a lane that went round the body never wrote that lane.
+    /// The restore is no proof that the body left `s4` alone, so the skip
+    /// stays closed.
+    #[test]
+    fn a_spill_inside_the_region_does_not_open_it() {
+        let mut body = vec![];
+        body.extend(WRITELANE_S4);
+        body.push(COUNT_S4);
+        body.extend(READLANE_S4);
+        let mut words = vec![0xBE84_0381, SAVE, CMPX, execz(body.len() as u32)]; // s_mov_b32 s4, 1
+        words.extend(body);
+        words.extend([RESTORE, V2_IS_S4, S_ENDPGM]);
+        let p = build_words(&words);
+        let st = crate::structure::structure(&p).unwrap();
+        assert!(
+            st.restored.values().any(|&(_, at)| at == 1),
+            "the read back is from the body's own spill: {:?}",
+            st.restored
+        );
+        assert!(matches!(p.blocks[0].exit, Exit::Branch { .. }));
+        let mut around = vec![false; p.blocks.len()];
+        around[1] = true;
+        assert!(walked_with_restored(&p, &around, None).is_none());
+        assert!(
+            walked_with_restored(&p, &around, Some(&st.restored)).is_none(),
+            "a spill inside the body is no reason to open it"
+        );
+    }
+
+    /// The same body with the spill before the branch: a lane that goes round
+    /// it ran the spill, so the read back is the value it already had and the
+    /// body is walked (the tiled sun-shadow programs `20b78ee1`, `ce79e9eb`,
+    /// `f133e35e` and `fa0bd10a` spill before the `if` this way).
+    #[test]
+    fn a_spill_before_the_region_opens_it() {
+        let mut body = vec![COUNT_S4];
+        body.extend(READLANE_S4);
+        let mut words = vec![0xBE84_0381, SAVE]; // s_mov_b32 s4, 1
+        words.extend(WRITELANE_S4);
+        words.push(CMPX);
+        words.push(execz(body.len() as u32));
+        words.extend(body);
+        words.extend([RESTORE, V2_IS_S4, S_ENDPGM]);
+        let p = build_words(&words);
+        let st = crate::structure::structure(&p).unwrap();
+        assert!(
+            st.restored.values().any(|&(_, at)| at == 0),
+            "the read back is from the spill before the branch: {:?}",
+            st.restored
+        );
+        assert!(matches!(p.blocks[0].exit, Exit::Branch { .. }));
+        let mut around = vec![false; p.blocks.len()];
+        around[1] = true;
+        assert!(walked_with_restored(&p, &around, None).is_none());
+        assert!(
+            walked_with_restored(&p, &around, Some(&st.restored)).is_some(),
+            "a spill before the region is one a lane that went round ran"
+        );
     }
 }
