@@ -579,6 +579,9 @@ fn pump(s: &mut State) {
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
         const NEXT_MAX_WORDS: usize = 56_000;
+        // `VICTORY_METAL_EARLY_COMMIT=1`: commit once the buffer holds this
+        // many encoded segments or this much encode, whichever comes first.
+        let early = crate::metal_early::cut();
         let mut chunk: Vec<(Arc<Segment>, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
@@ -586,7 +589,16 @@ fn pump(s: &mut State) {
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
-            if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
+            let (max_segs, max_words) = match early {
+                Some(early) => (max_segs.min(early.segs), max_words),
+                None => (max_segs, max_words),
+            };
+            // Nothing is encoded yet here, so the time budget is an estimate
+            // from the rate the submit worker measured; with none measured yet
+            // the segment budget alone cuts.
+            let full = early
+                .is_some_and(|early| early.full(non_empty, crate::metal_early::estimate_us(words, 0)));
+            if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words || full) {
                 submit_chunk(std::mem::take(&mut chunk));
                 non_empty = 0;
                 words = 0;
@@ -877,7 +889,16 @@ fn workers() {
                         && !words.is_empty()
                     {
                         const MAX_MERGED_WORDS: usize = 56_000;
-                        while matches!(
+                        // `VICTORY_METAL_EARLY_COMMIT=1`: stop merging into a
+                        // buffer that already holds its encoded segments or its
+                        // encode time, or the small chunks `submit_batch` cut
+                        // are made large again here, in front of the commit.
+                        let early = crate::metal_early::cut();
+                        let mut full = early.is_some_and(|early| {
+                            early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
+                        });
+                        while !full
+                            && matches!(
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })
                                 if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
@@ -897,6 +918,9 @@ fn workers() {
                             owed.segments.extend(next_owed.segments);
                             owed.pins.extend_from(next_owed.pins);
                             owed.staging.extend(next_owed.staging);
+                            full = early.is_some_and(|early| {
+                                early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
+                            });
                         }
                     }
                     job
@@ -929,7 +953,11 @@ fn workers() {
                         }
                         let enc_t0 = std::time::Instant::now();
                         let res = m.submit_words(&words);
-                        ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let encoded_ns = enc_t0.elapsed().as_nanos() as u64;
+                        ENCODE_NS.fetch_add(encoded_ns, Ordering::Relaxed);
+                        // The rate `VICTORY_METAL_EARLY_COMMIT` estimates the
+                        // next buffer's encode time with.
+                        crate::metal_early::note_encoded(words.len(), encoded_ns);
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {

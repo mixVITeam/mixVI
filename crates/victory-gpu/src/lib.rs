@@ -202,6 +202,10 @@ mod switch;
 #[cfg(windows)]
 mod tdr;
 mod wait_probe;
+// mac: commit a frame's work in pieces as it is encoded, so the GPU starts on
+// the first part of a frame while the rest is encoded
+// (`VICTORY_METAL_EARLY_COMMIT`); plain std, so its tests run everywhere.
+mod metal_early;
 mod whole_changed;
 mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.
