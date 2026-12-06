@@ -1,15 +1,21 @@
 //! The console's quad sample mask (`OMSetSampleMaskX`, list method 0x470):
-//! a pixel program drops the pixels of a 2×2 quad whose sample 0 the draw's
-//! mask leaves out (`emit::Options::quad_sample_mask`,
-//! `VICTORY_SAMPLE_MASK=1`).
+//! a pixel program drops the pixels of a 2×2 quad whose bit of the draw's
+//! mask is clear (`emit::Options::quad_sample_mask`, `VICTORY_SAMPLE_MASK=1`).
 //!
 //! The console's mask is four 16-bit groups, one a pixel of the quad, and
 //! the title sets it through `OMSetSampleMaskX` for dithered, stippled
 //! transparency: a 25, 50 or 75 % mask of complementary pairs. The host's
-//! target has one sample a pixel, so a pixel the console drops every sample
-//! of is a pixel the host drops: the bit the mask holds there, and a
-//! `discard`. Sample 0 of each pixel maps to one bit of its group, in
-//! row-major order in the quad.
+//! target has one sample a pixel, so a pixel the console covers any sample
+//! of is a pixel the host draws whole, and only a pixel the console drops
+//! every sample of is dropped: the bit the host makes of its group
+//! (`victory_gpu`'s `mask_count::quads`, which sets it for a group with any
+//! sample), and a `discard`. Reading the group's sample 0 alone took whole
+//! translucent layers away: a mask that covers a pixel at samples 1 to 3 and
+//! leaves sample 0 clear dropped every pixel of the layer it stipples, where
+//! with the pattern off that layer draws. Asked about the group as a whole,
+//! both halves of a crossfade's pair draw, as they do with the pattern off,
+//! which is the safe way round: the console's dither is what a one-sample
+//! target cannot show, not a reason to lose a surface.
 //!
 //! The draw's quad mask arrives in user data
 //! ([`super::super::USER_QUAD_SAMPLE_MASK`]); the quad position is
@@ -30,8 +36,8 @@ pub(crate) fn quad_discards() -> usize {
 }
 
 impl Lower<'_> {
-    /// Sample 0 of each pixel maps to one bit in row-major order in its 2×2
-    /// quad: its bit of the draw's mask clear, the program discards. Pixel
+    /// A pixel's bit of the quad is set when the draw's mask covers any
+    /// sample of it, row-major: its bit clear, the program discards. Pixel
     /// programs only, and only with [`Options::quad_sample_mask`]
     /// (`super::super::Options`).
     pub(super) fn apply_quad_sample_mask(&mut self) -> Result<(), Stop> {

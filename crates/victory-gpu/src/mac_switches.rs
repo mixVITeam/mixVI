@@ -790,10 +790,11 @@ pub(crate) fn quad_swap() -> bool {
 /// Whether the console's quad sample mask reaches pixel programs
 /// (`victory_shader::emit::Options::quad_sample_mask`, `lower::sample_mask`
 /// there; from BareMetalVI 41f52b2d): a draw whose mask
-/// (`OMSetSampleMaskX`, list method 0x470) leaves a pixel's sample out
-/// discards that pixel, so the 25, 50 and 75 % stipple the title sets in
-/// complementary pairs reaches the temporal upscaler that expects it. Only
-/// with `VICTORY_SAMPLE_MASK=1`.
+/// (`OMSetSampleMaskX`, list method 0x470) leaves every sample of a pixel
+/// out discards that pixel, so the 25, 50 and 75 % stipple the title sets in
+/// complementary pairs reaches the temporal upscaler that expects it
+/// (`mask_count::quads`: one host sample a pixel, kept when any of the
+/// group's samples is). Only with `VICTORY_SAMPLE_MASK=1`.
 pub(crate) fn sample_mask() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
