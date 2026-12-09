@@ -1221,6 +1221,23 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            // mac: `MIX_METAL_NO_APP_NAP=1` (off by default): tell macOS the
+            // game is user-initiated, latency-critical work for as long as the
+            // library lives, so App Nap does not lower its priority while its
+            // window is covered or on a display that is off. In a 2 h 40 min
+            // play session App Nap took the frame rate from 15-18 fps to
+            // 0.1-3 fps for the hour it held (runningboardd "Set AppNap state
+            // ... cpu:Y"). It does the same as `defaults write -g
+            // NSAppSleepDisabled -bool YES` for this process only, and does not
+            // keep the Mac from sleeping.
+            const char *nap = getenv("MIX_METAL_NO_APP_NAP");
+            if (nap && strcmp(nap, "1") == 0) {
+                static id<NSObject> no_app_nap;
+                no_app_nap = [[NSProcessInfo processInfo]
+                    beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                                      reason:@"game rendering"];
+                fprintf(stderr, "mix_metal: MIX_METAL_NO_APP_NAP=1: App Nap held off (%s)\n", no_app_nap ? "on" : "refused");
+            }
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             chain_event = [device newEvent];
