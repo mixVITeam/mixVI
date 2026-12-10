@@ -1361,6 +1361,8 @@ struct temporal_args {
 static struct temporal_args mfx_temporal_waiting;
 static void mfx_init(void);
 static void mfx_temporal_warm(void);
+static id<MTLTexture> mfx_temp_texture(MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
+        MTLTextureUsage usage);
 static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
         id<MTLTexture> *present_src, id<MTLTexture> target, u64 frame);
 
@@ -1400,26 +1402,111 @@ static void mfx_init(void)
     }
 }
 
-// MetalFX compiles its pipelines the first time a scaler is made: 2.1 s on an
-// M5 Pro (phase A's probe), and 21-29 ms for every one after it. So one is made
-// and dropped here, at init, and the scaler the first dispatch needs costs
-// milliseconds instead of stalling the first frame of the run.
+// The scaler, made and RUN once at init, before a frame is drawn. Two reasons:
+// MetalFX compiles its pipelines the first time a scaler is made (2.1 s on an
+// M5 Pro, phase A's probe, 21-29 ms after that), so the first real frame costs
+// milliseconds; and a scaler that cannot run in this process has to say so now
+// rather than take the GPU down 75 s into a run. That is what happened: under
+// Wine the scaler's model compile fails (`com.apple.appleneuralengine Code=26
+// doCompileModel:...sandboxExtension...: Bad argument`) and its encodings end in
+// GPU timeouts, which taint every later command buffer (n28-prison-metalfx,
+// n28-walk-metalfx). The same scaler, these same formats and sizes, runs at
+// 2.5 ms a frame in a plain process (probe in the notes), so the check below is
+// the only way to know before the title gets there.
+//
+// A preflight that is too slow is a failure too: the first encode in the wedged
+// runs took 4.1 s against 5 ms here, and a run cannot afford to find that out
+// mid-frame.
+#define MFX_PREFLIGHT_MS 1000.0
 static void mfx_temporal_warm(void)
 {
     u64 started = now_ns();
     MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
-    desc.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
-    desc.depthTextureFormat = MTLPixelFormatDepth32Float;
-    desc.motionTextureFormat = MTLPixelFormatRG16Float;
+    desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
+    desc.depthTextureFormat = MTLPixelFormatDepth32Float_Stencil8;
+    // The title's motion texture: 0x41 in the runs (RG16_UNORM as mix_gpu names
+    // it), which MetalFX accepts.
+    desc.motionTextureFormat = (MTLPixelFormat)65;
     desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
-    desc.inputWidth = 1066;
-    desc.inputHeight = 600;
+    desc.inputWidth = 1280;
+    desc.inputHeight = 720;
     desc.outputWidth = mfx_drawable_size.width > 0 ? (NSUInteger)mfx_drawable_size.width : 1920;
     desc.outputHeight = mfx_drawable_size.height > 0 ? (NSUInteger)mfx_drawable_size.height : 1080;
     desc.autoExposureEnabled = YES;
-    id<MTLFXTemporalScaler> warm = [desc newTemporalScalerWithDevice:device];
-    fprintf(stderr, "mix_metal: MetalFX temporal warmed in %.0f ms (%s)\n",
-            (double)(now_ns() - started) / 1e6, warm ? "created" : "refused");
+    // Compile now, at creation, so a scaler that cannot initialize refuses here
+    // instead of returning a half-made one that hangs the queue later.
+    desc.requiresSynchronousInitialization = YES;
+    NSUInteger out_w = desc.outputWidth, out_h = desc.outputHeight;
+    id<MTLFXTemporalScaler> scaler = [desc newTemporalScalerWithDevice:device];
+    u64 made = now_ns();
+    if (!scaler) {
+        fprintf(stderr, "mix_metal: MetalFX temporal REFUSED: the scaler would not be created; "
+                "the title's own picture is shown as before\n");
+        mfx_temporal_enabled = 0;
+        return;
+    }
+    MTLTextureUsage read = MTLTextureUsageShaderRead;
+    id<MTLTexture> color = mfx_temp_texture(MTLPixelFormatRGBA16Float, 1280, 720,
+        read | MTLTextureUsageRenderTarget);
+    id<MTLTexture> depth = mfx_temp_texture(MTLPixelFormatDepth32Float_Stencil8, 1280, 720,
+        read | MTLTextureUsageRenderTarget);
+    id<MTLTexture> motion = mfx_temp_texture((MTLPixelFormat)65, 1280, 720,
+        read | MTLTextureUsageRenderTarget);
+    id<MTLTexture> out = mfx_temp_texture(MTLPixelFormatBGRA8Unorm, out_w, out_h,
+        read | MTLTextureUsageRenderTarget | scaler.outputTextureUsage);
+    int ran = 0;
+    double ran_ms = 0.0;
+    if (color && depth && motion && out) {
+        scaler.colorTexture = color;
+        scaler.depthTexture = depth;
+        scaler.motionTexture = motion;
+        scaler.outputTexture = out;
+        scaler.preExposure = 1.0f;
+        scaler.reset = YES;
+        scaler.depthReversed = YES;
+        scaler.motionVectorScaleX = 1280.0f;
+        scaler.motionVectorScaleY = 720.0f;
+        MTLCommandBufferDescriptor *cbd = [MTLCommandBufferDescriptor new];
+        cbd.retainedReferences = NO;
+        id<MTLCommandBuffer> cb = [queue commandBufferWithDescriptor:cbd];
+        u64 encode_started = now_ns();
+        [scaler encodeToCommandBuffer:cb];
+        [cb commit];
+        [cb waitUntilCompleted];
+        ran_ms = (double)(now_ns() - encode_started) / 1e6;
+        ran = (cb.status == MTLCommandBufferStatusCompleted);
+        scaler.colorTexture = nil;
+        scaler.depthTexture = nil;
+        scaler.motionTexture = nil;
+        scaler.outputTexture = nil;
+        if (!ran)
+            fprintf(stderr, "mix_metal: MetalFX temporal: the preflight encode failed (status %d, %s)\n",
+                    (int)cb.status, cb.error.localizedDescription.UTF8String ?: "-");
+    }
+    if (!ran || ran_ms > MFX_PREFLIGHT_MS) {
+        fprintf(stderr, "mix_metal: MetalFX temporal REFUSED: it made a scaler in %.0f ms but its "
+                "first encode %s (%.0f ms); the title's own picture is shown as before, and "
+                "MIX_METALFX=spatial is the path to run\n",
+                (double)(made - started) / 1e6, ran ? "was too slow" : "did not complete", ran_ms);
+        mfx_temporal_enabled = 0;
+        return;
+    }
+    fprintf(stderr, "mix_metal: MetalFX temporal ready in %.0f ms (scaler %.0f ms, first encode "
+            "%.1f ms)\n", (double)(now_ns() - started) / 1e6,
+            (double)(made - started) / 1e6, ran_ms);
+}
+
+/// A texture for the preflight: private, untracked, gone when it leaves scope.
+static id<MTLTexture> mfx_temp_texture(MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
+        MTLTextureUsage usage)
+{
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+        width:w height:h mipmapped:NO];
+    td.usage = usage;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:td];
+    if (texture) make_resident(texture);
+    return texture;
 }
 
 // A float word from the PE side, where floats travel as their bits: the two
@@ -1479,6 +1566,9 @@ static id<MTLFXTemporalScaler> mfx_get_temporal_scaler(id<MTLTexture> color,
         desc.reactiveMaskTextureEnabled = YES;
         desc.reactiveMaskTextureFormat = reactive.pixelFormat;
     }
+    // As in the preflight: initialized here, so a refusal is a nil scaler rather
+    // than a half-made one that takes the GPU down later.
+    desc.requiresSynchronousInitialization = YES;
     u64 started = now_ns();
     id<MTLFXTemporalScaler> scaler = [desc newTemporalScalerWithDevice:device];
     if (!scaler) {
@@ -4066,8 +4156,15 @@ static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
         NSUInteger out_w = target.width, out_h = target.height;
         [mfx_commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
-                if (atomic_fetch_add(&mfx_temporal_failed, 1) < 4)
-                    fprintf(stderr, "mix_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
+                // A GPU error here taints every later command buffer of the run
+                // (n28-prison-metalfx: 175,232 failed submissions, the picture
+                // frozen). Stop asking for temporal passes at the first one, so
+                // what is left of the run costs nothing more than it has to.
+                mfx_temporal_enabled = 0;
+                if (atomic_fetch_add(&mfx_temporal_failed, 1) == 0)
+                    fprintf(stderr, "mix_metal: MetalFX temporal STOPPED after a GPU error on its "
+                            "own command buffer: code %ld, %s; the title's picture is shown as "
+                            "before\n",
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                 return;
             }
