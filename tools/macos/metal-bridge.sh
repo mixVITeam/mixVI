@@ -4580,16 +4580,22 @@ static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
 }
 
 // 23: notes one frame's upscaling for that frame's present, which runs it
-// (`MIX_METALFX=temporal`). The textures are the title's, at its own render
-// size; floats arrive as their bits. Nothing is encoded here: the dispatch
-// happens while the title is still recording, and the present is the first
-// point where the frame's work is behind the pass that reads it.
+// (`MIX_METALFX=temporal`, or the helper under `MIX_METAL_TEMPORAL_UPSCALE=helper`).
+// The textures are the title's, at its own render size; floats arrive as their
+// bits. Nothing is encoded here: the dispatch happens while the title is still
+// recording, and the present is the first point where the frame's work is
+// behind the pass that reads it.
 static NTSTATUS metal_fx_temporal(void *p)
 {
     struct temporal_args *a = p;
     @autoreleasepool {
         a->ok = 0;
-        if (!mfx_temporal_enabled) {
+        // The helper is a route of its own: `mfx_init` clears
+        // `mfx_temporal_enabled` whenever the helper is selected, so testing
+        // that flag alone refused every dispatch the helper existed to serve
+        // (`n30-prison-helper`: the helper never received a frame, and the arm
+        // measured the title's own FSR 4 instead).
+        if (!mfx_temporal_enabled && !mfx_helper_enabled) {
             SAY(a->err, "MIX_METALFX is not temporal");
             mfx_temporal_waiting_ok = 0;
             return 0;
