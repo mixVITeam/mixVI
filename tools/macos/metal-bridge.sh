@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -1328,19 +1328,53 @@ static u64 mfx_in_w, mfx_in_h, mfx_out_w, mfx_out_h, mfx_in_fmt, mfx_out_fmt;
 static id<MTLTexture> mfx_input, mfx_output;
 static u64 mfx_input_w, mfx_input_h, mfx_input_fmt, mfx_input_usage;
 static u64 mfx_output_w, mfx_output_h, mfx_output_fmt, mfx_output_usage;
+
+// Opt-in the other way round (`MIX_METALFX=temporal`): the title's own
+// FidelityFX upscale answered with ONE MTLFXTemporalScaler, colour at the
+// title's render size straight to the drawable's size, at the present, and its
+// own upscale (which is the call we serve) and the spatial pass above do not
+// run. The input is the set of textures a FidelityFX dispatch hands over:
+// colour, depth, motion vectors, optionally exposure and a reactive mask.
+static int mfx_temporal_ok;
+static int mfx_temporal_enabled;
+static id<MTLFXTemporalScaler> mfx_temporal;
+static id<MTLTexture> mfx_temporal_out;
+static u64 mfx_temporal_out_w, mfx_temporal_out_h, mfx_temporal_out_fmt, mfx_temporal_out_usage;
+static u64 mfx_temporal_color_fmt, mfx_temporal_depth_fmt, mfx_temporal_motion_fmt;
+static u64 mfx_temporal_reactive_fmt, mfx_temporal_auto_exposure;
+static u64 mfx_temporal_in_w, mfx_temporal_in_h, mfx_temporal_out_scaled_w, mfx_temporal_out_scaled_h;
+/// A scaler made this frame has no history: the first encode resets.
+static int mfx_temporal_fresh;
+static u64 mfx_temporal_last_line_ns;
+static _Atomic u64 mfx_temporal_ran;
+static _Atomic u64 mfx_temporal_failed;
+static int mfx_temporal_waiting_ok;
+struct temporal_args {
+    u64 color, depth, motion, exposure, reactive;
+    u64 width, height, jitter_x, jitter_y, motion_scale_x, motion_scale_y;
+    u64 pre_exposure, reset, depth_reversed, ok;
+    char err[128];
+};
+static struct temporal_args mfx_temporal_waiting;
 static void mfx_init(void);
+static void mfx_temporal_warm(void);
+static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
+        id<MTLTexture> *present_src, id<MTLTexture> target);
 
 static void mfx_init(void)
 {
     if ([MTLFXSpatialScalerDescriptor class])
         mfx_spatial_ok = [MTLFXSpatialScalerDescriptor supportsDevice:device] ? 1 : 0;
+    if ([MTLFXTemporalScalerDescriptor class])
+        mfx_temporal_ok = [MTLFXTemporalScalerDescriptor supportsDevice:device] ? 1 : 0;
     const char *mode = getenv("MIX_METALFX");
     mfx_spatial_enabled = mfx_spatial_ok && mode &&
         (strcasecmp(mode, "spatial") == 0 || strcmp(mode, "1") == 0);
+    mfx_temporal_enabled = mfx_temporal_ok && mode && strcasecmp(mode, "temporal") == 0;
     const char *trace = getenv("MIX_METALFX_TRACE");
     mfx_trace = trace && strcmp(trace, "1") == 0;
     const char *output = getenv("MIX_METALFX_OUTPUT");
-    if (mfx_spatial_enabled && output && output[0]) {
+    if ((mfx_spatial_enabled || mfx_temporal_enabled) && output && output[0]) {
         unsigned w, h;
         char trailing;
         if (sscanf(output, "%ux%u%c", &w, &h, &trailing) == 2 &&
@@ -1350,12 +1384,124 @@ static void mfx_init(void)
             fprintf(stderr, "mix_metal: MIX_METALFX_OUTPUT expects WxH (max 4096)\n");
         }
     }
-    if (mode && mode[0]) {
+    if (mfx_temporal_enabled) {
+        fprintf(stderr, "mix_metal: MetalFX temporal enabled (supported=%d, output=%lux%lu)\n",
+                mfx_temporal_ok, (unsigned long)mfx_drawable_size.width,
+                (unsigned long)mfx_drawable_size.height);
+        mfx_temporal_warm();
+    } else if (mode && mode[0]) {
         fprintf(stderr, "mix_metal: MetalFX spatial %s (supported=%d, output=%lux%lu)\n",
                 mfx_spatial_enabled ? "enabled" : "unavailable or disabled",
                 mfx_spatial_ok, (unsigned long)mfx_drawable_size.width,
                 (unsigned long)mfx_drawable_size.height);
     }
+}
+
+// MetalFX compiles its pipelines the first time a scaler is made: 2.1 s on an
+// M5 Pro (phase A's probe), and 21-29 ms for every one after it. So one is made
+// and dropped here, at init, and the scaler the first dispatch needs costs
+// milliseconds instead of stalling the first frame of the run.
+static void mfx_temporal_warm(void)
+{
+    u64 started = now_ns();
+    MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+    desc.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
+    desc.depthTextureFormat = MTLPixelFormatDepth32Float;
+    desc.motionTextureFormat = MTLPixelFormatRG16Float;
+    desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+    desc.inputWidth = 1066;
+    desc.inputHeight = 600;
+    desc.outputWidth = mfx_drawable_size.width > 0 ? (NSUInteger)mfx_drawable_size.width : 1920;
+    desc.outputHeight = mfx_drawable_size.height > 0 ? (NSUInteger)mfx_drawable_size.height : 1080;
+    desc.autoExposureEnabled = YES;
+    id<MTLFXTemporalScaler> warm = [desc newTemporalScalerWithDevice:device];
+    fprintf(stderr, "mix_metal: MetalFX temporal warmed in %.0f ms (%s)\n",
+            (double)(now_ns() - started) / 1e6, warm ? "created" : "refused");
+}
+
+// A float word from the PE side, where floats travel as their bits: the two
+// halves must agree on these values and nothing else (`memcpy` rather than a
+// pun, which is undefined behaviour with strict aliasing).
+static float mfx_f32(u64 word)
+{
+    float value;
+    uint32_t bits = (uint32_t)word;
+    memcpy(&value, &bits, sizeof value);
+    return value;
+}
+
+static int mfx_temporal_inputs_ok(id<MTLTexture> color, id<MTLTexture> depth,
+        id<MTLTexture> motion)
+{
+    // MetalFX reads all three; a texture made without the usage it asks for is
+    // an invalid read, not a slow one. Mix's own textures always have shader
+    // read (`usage_for`), so this refuses a frame rather than read garbage.
+    return ((color.usage & mfx_temporal.colorTextureUsage) == mfx_temporal.colorTextureUsage) &&
+        ((depth.usage & mfx_temporal.depthTextureUsage) == mfx_temporal.depthTextureUsage) &&
+        ((motion.usage & mfx_temporal.motionTextureUsage) == mfx_temporal.motionTextureUsage);
+}
+
+static id<MTLFXTemporalScaler> mfx_get_temporal_scaler(id<MTLTexture> color,
+        id<MTLTexture> depth, id<MTLTexture> motion, id<MTLTexture> exposure,
+        id<MTLTexture> reactive, NSUInteger out_w, NSUInteger out_h)
+{
+    if (!mfx_temporal_enabled || !color || !depth || !motion) return nil;
+    NSUInteger in_w = color.width, in_h = color.height;
+    if (!in_w || !in_h || !out_w || !out_h) return nil;
+    u64 auto_exposure = exposure ? 0 : 1;
+    u64 reactive_fmt = reactive ? (u64)reactive.pixelFormat : 0;
+    if (mfx_temporal &&
+        mfx_temporal_color_fmt == (u64)color.pixelFormat &&
+        mfx_temporal_depth_fmt == (u64)depth.pixelFormat &&
+        mfx_temporal_motion_fmt == (u64)motion.pixelFormat &&
+        mfx_temporal_reactive_fmt == reactive_fmt &&
+        mfx_temporal_auto_exposure == auto_exposure &&
+        mfx_temporal_in_w == in_w && mfx_temporal_in_h == in_h &&
+        mfx_temporal_out_scaled_w == out_w && mfx_temporal_out_scaled_h == out_h)
+        return mfx_temporal;
+    MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+    desc.colorTextureFormat = color.pixelFormat;
+    desc.depthTextureFormat = depth.pixelFormat;
+    desc.motionTextureFormat = motion.pixelFormat;
+    desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+    desc.inputWidth = in_w;
+    desc.inputHeight = in_h;
+    desc.outputWidth = out_w;
+    desc.outputHeight = out_h;
+    // The title's colour is HDR and it hands over no 1x1 exposure texture, so
+    // the scaler reads the frame's own exposure; it also divides by the
+    // pre-exposure the dispatch carries.
+    desc.autoExposureEnabled = auto_exposure ? YES : NO;
+    if (reactive) {
+        desc.reactiveMaskTextureEnabled = YES;
+        desc.reactiveMaskTextureFormat = reactive.pixelFormat;
+    }
+    u64 started = now_ns();
+    id<MTLFXTemporalScaler> scaler = [desc newTemporalScalerWithDevice:device];
+    if (!scaler) {
+        fprintf(stderr, "mix_metal: MTLFXTemporalScaler creation failed (%lux%lu -> %lux%lu, "
+                "colour %lu depth %lu motion %lu)\n",
+                (unsigned long)in_w, (unsigned long)in_h, (unsigned long)out_w,
+                (unsigned long)out_h, (unsigned long)color.pixelFormat,
+                (unsigned long)depth.pixelFormat, (unsigned long)motion.pixelFormat);
+        return nil;
+    }
+    mfx_temporal = scaler;
+    mfx_temporal_color_fmt = (u64)color.pixelFormat;
+    mfx_temporal_depth_fmt = (u64)depth.pixelFormat;
+    mfx_temporal_motion_fmt = (u64)motion.pixelFormat;
+    mfx_temporal_reactive_fmt = reactive_fmt;
+    mfx_temporal_auto_exposure = auto_exposure;
+    mfx_temporal_in_w = in_w; mfx_temporal_in_h = in_h;
+    mfx_temporal_out_scaled_w = out_w; mfx_temporal_out_scaled_h = out_h;
+    mfx_temporal_fresh = 1;
+    fprintf(stderr, "mix_metal: MetalFX temporal scaler %lux%lu -> %lux%lu in %.0f ms "
+            "(colour %lu, depth %lu, motion %lu, %s exposure, %s reactive mask)\n",
+            (unsigned long)in_w, (unsigned long)in_h, (unsigned long)out_w, (unsigned long)out_h,
+            (double)(now_ns() - started) / 1e6, (unsigned long)color.pixelFormat,
+            (unsigned long)depth.pixelFormat, (unsigned long)motion.pixelFormat,
+            auto_exposure ? "auto" : "the title's", reactive ? "with" : "no");
+    return scaler;
 }
 
 static id<MTLTexture> mfx_private_texture(__strong id<MTLTexture> *slot,
@@ -3286,7 +3432,14 @@ static NTSTATUS present(void *p)
         }
         if (labels_enabled()) commands.label = @"present";
         id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
-        if (mfx_spatial_enabled && pipeline && present_src &&
+        // The title's own upscale is the call we serve on this route, so the
+        // plane it hands over is never filled: the picture is the temporal
+        // scaler's own output, and the spatial pass below does not run over it.
+        int did_temporal = 0;
+        if (mfx_temporal_enabled && pipeline && commands) {
+            did_temporal = mfx_temporal_frame(&commands, &present_src, target);
+        }
+        if (!did_temporal && mfx_spatial_enabled && pipeline && present_src &&
             target.width >= present_src.width && target.height >= present_src.height &&
             (target.width != present_src.width || target.height != present_src.height)) {
             NSUInteger iw = present_src.width, ih = present_src.height;
@@ -3814,6 +3967,138 @@ static void report_refused_wrap(u64 va, u64 len)
         }
     }
     fprintf(stderr, "mix_metal:   %d subregions in the range\n", n);
+}
+
+// One frame's MetalFX temporal pass, in the present (`MIX_METALFX=temporal`).
+// Everything the frame submitted is ordered before it: it is encoded into its
+// own command buffer, enqueued behind the ones committed so far, so the colour,
+// depth and motion vectors it reads are the ones the title finished writing.
+// The present that follows shows its output 1:1 and draws the interface over it,
+// exactly as it drew it over the spatial scaler's output. Returns 1 when it has
+// a picture for the present (`*present_src`), 0 to leave the frame as it was.
+static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
+        id<MTLTexture> *present_src, id<MTLTexture> target)
+{
+    int wanted = mfx_temporal_waiting_ok;
+    mfx_temporal_waiting_ok = 0;
+    // Nothing dispatched yet and nothing shown yet: the frame goes out as the
+    // title handed it over rather than as an empty output of ours.
+    if (!wanted && !mfx_temporal_out) return 0;
+    id<MTLTexture> color = wanted && mfx_temporal_waiting.color ? OBJ(mfx_temporal_waiting.color) : nil;
+    id<MTLTexture> depth = wanted && mfx_temporal_waiting.depth ? OBJ(mfx_temporal_waiting.depth) : nil;
+    id<MTLTexture> motion = wanted && mfx_temporal_waiting.motion ? OBJ(mfx_temporal_waiting.motion) : nil;
+    id<MTLTexture> exposure = wanted && mfx_temporal_waiting.exposure ? OBJ(mfx_temporal_waiting.exposure) : nil;
+    id<MTLTexture> reactive = wanted && mfx_temporal_waiting.reactive ? OBJ(mfx_temporal_waiting.reactive) : nil;
+    // The output is ours, at the drawable's size, and it survives a frame that
+    // had no upscaling: a run then shows the last picture instead of the
+    // title's own output, which nothing fills on this route.
+    id<MTLTexture> out = mfx_private_texture(&mfx_temporal_out, &mfx_temporal_out_w,
+        &mfx_temporal_out_h, &mfx_temporal_out_fmt, &mfx_temporal_out_usage,
+        target.width, target.height, MTLPixelFormatBGRA8Unorm,
+        MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    if (!out) return 0;
+    id<MTLFXTemporalScaler> scaler = wanted ? mfx_get_temporal_scaler(
+        color, depth, motion, exposure, reactive, target.width, target.height) : nil;
+    if (scaler && !mfx_temporal_inputs_ok(color, depth, motion)) {
+        static _Atomic u64 said = 0;
+        if (atomic_fetch_add(&said, 1) < 4)
+            fprintf(stderr, "mix_metal: MetalFX temporal: a texture the scaler reads was made "
+                    "without its usage; the frame is not upscaled\n");
+        scaler = nil;
+    }
+    if (scaler) {
+        // MetalFX's own allocations (its history) join the residency set before
+        // it encodes, as the spatial scaler's do.
+        os_unfair_lock_lock(&residency_lock);
+        if (residency_added) residency_commit_locked();
+        os_unfair_lock_unlock(&residency_lock);
+        float jitter_x = mfx_f32(mfx_temporal_waiting.jitter_x);
+        float jitter_y = mfx_f32(mfx_temporal_waiting.jitter_y);
+        int fresh = mfx_temporal_fresh;
+        int reset = fresh || mfx_temporal_waiting.reset;
+        scaler.colorTexture = color;
+        scaler.depthTexture = depth;
+        scaler.motionTexture = motion;
+        scaler.exposureTexture = exposure;
+        scaler.reactiveMaskTexture = reactive;
+        scaler.preExposure = mfx_f32(mfx_temporal_waiting.pre_exposure);
+        scaler.jitterOffsetX = jitter_x;
+        scaler.jitterOffsetY = jitter_y;
+        scaler.motionVectorScaleX = mfx_f32(mfx_temporal_waiting.motion_scale_x);
+        scaler.motionVectorScaleY = mfx_f32(mfx_temporal_waiting.motion_scale_y);
+        scaler.reset = reset ? YES : NO;
+        scaler.depthReversed = mfx_temporal_waiting.depth_reversed ? YES : NO;
+        mfx_temporal_fresh = 0;
+        scaler.outputTexture = out;
+        scaler.fence = fence;
+        // Its own command buffer, as the spatial pass has: MetalFX's internal
+        // work does not share one with the title's unretained resources.
+        [*commands commit];
+        id<MTLCommandBuffer> mfx_commands = [queue commandBuffer];
+        if (labels_enabled()) mfx_commands.label = @"metalfx-temporal";
+        [scaler encodeToCommandBuffer:mfx_commands];
+        scaler.colorTexture = nil;
+        scaler.depthTexture = nil;
+        scaler.motionTexture = nil;
+        scaler.exposureTexture = nil;
+        scaler.reactiveMaskTexture = nil;
+        scaler.outputTexture = nil;
+        u64 frame = atomic_fetch_add(&mfx_temporal_ran, 1) + 1;
+        NSUInteger in_w = color.width, in_h = color.height;
+        NSUInteger out_w = target.width, out_h = target.height;
+        [mfx_commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status == MTLCommandBufferStatusError) {
+                if (atomic_fetch_add(&mfx_temporal_failed, 1) < 4)
+                    fprintf(stderr, "mix_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
+                            (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                return;
+            }
+            if (!mfx_trace) return;
+            // Every 5 s, not every frame: the line says which sizes, which
+            // jitter, and whether the history was dropped.
+            u64 now = now_ns();
+            u64 last = mfx_temporal_last_line_ns;
+            if (last && now - last < 5000000000ull) return;
+            mfx_temporal_last_line_ns = now;
+            fprintf(stderr, "mix_metal: MetalFX temporal frame %llu (%lux%lu -> %lux%lu, "
+                    "jitter %.3f,%.3f%s)\n",
+                    (unsigned long long)frame, (unsigned long)in_w, (unsigned long)in_h,
+                    (unsigned long)out_w, (unsigned long)out_h, jitter_x, jitter_y,
+                    fresh ? ", new history" : (reset ? ", reset" : ""));
+        }];
+        [mfx_commands commit];
+        *commands = [queue commandBuffer];
+        if (labels_enabled() && *commands) (*commands).label = @"present";
+    }
+    *present_src = out;
+    return 1;
+}
+
+// 23: notes one frame's upscaling for that frame's present, which runs it
+// (`MIX_METALFX=temporal`). The textures are the title's, at its own render
+// size; floats arrive as their bits. Nothing is encoded here: the dispatch
+// happens while the title is still recording, and the present is the first
+// point where the frame's work is behind the pass that reads it.
+static NTSTATUS metal_fx_temporal(void *p)
+{
+    struct temporal_args *a = p;
+    @autoreleasepool {
+        a->ok = 0;
+        if (!mfx_temporal_enabled) {
+            SAY(a->err, "MIX_METALFX is not temporal");
+            mfx_temporal_waiting_ok = 0;
+            return 0;
+        }
+        if (!a->color || !a->depth || !a->motion || !a->width || !a->height) {
+            SAY(a->err, "the upscaling has no colour, depth or motion vectors");
+            mfx_temporal_waiting_ok = 0;
+            return 0;
+        }
+        mfx_temporal_waiting = *a;
+        mfx_temporal_waiting_ok = 1;
+        a->ok = 1;
+    }
+    return 0;
 }
 
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
@@ -7998,6 +8283,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     flush_archives,
     pass_stats,
     begin_submit,
+    metal_fx_temporal,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

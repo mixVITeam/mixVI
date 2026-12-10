@@ -9,6 +9,9 @@
 
 mod bridge;
 pub(crate) mod format;
+/// mac: the frame's MetalFX temporal upscaling, from the title's FidelityFX
+/// dispatch to the bridge's scaler (`MIX_METALFX=temporal`).
+pub(crate) mod metalfx;
 pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
@@ -31,7 +34,7 @@ use std::time::{Duration, Instant};
 use bridge::RegionArgs;
 use bridge::{
     AliasableArgs, Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs,
-    ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
+    ResidentArgs, SubmitArgs, TemporalArgs, WaitArgs, WrapArgs,
 };
 pub(crate) use bridge::{
     DepthArgs, SamplerArgs, TEX_FLAG_ALIAS_POOL, TEX_FLAG_EXCLUSIVE, TEX_FLAG_RT_POOL, TextureArgs, VertexInput,
@@ -823,12 +826,56 @@ impl Metal {
         }
     }
 
+    /// Hands one frame's MetalFX temporal upscaling to the bridge
+    /// (`MIX_METALFX=temporal`). The bridge keeps it and runs it where the
+    /// frame's present is encoded, into its own output, which the present then
+    /// shows in place of the title's plane. A refusal is said once, with the
+    /// bridge's reason, and the frame is shown the old way.
+    fn upscale(&self, upscale: &metalfx::Upscale) {
+        let word = |value: f32| u64::from(value.to_bits());
+        let mut args = TemporalArgs {
+            color: upscale.color.handle,
+            depth: upscale.depth.handle,
+            motion: upscale.motion.handle,
+            exposure: upscale.exposure.as_ref().map_or(0, |t| t.handle),
+            reactive: upscale.reactive.as_ref().map_or(0, |t| t.handle),
+            width: u64::from(upscale.render[0]),
+            height: u64::from(upscale.render[1]),
+            jitter_x: word(upscale.jitter[0]),
+            jitter_y: word(upscale.jitter[1]),
+            motion_scale_x: word(upscale.motion_scale[0]),
+            motion_scale_y: word(upscale.motion_scale[1]),
+            pre_exposure: word(upscale.pre_exposure),
+            reset: u64::from(upscale.reset),
+            depth_reversed: u64::from(upscale.depth_reversed),
+            ok: 0,
+            err: [0; 128],
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::MetalFxTemporal, &mut args) };
+        if args.ok == 0 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    why = bridge::text(&args.err),
+                    "MetalFX temporal: the bridge cannot upscale this frame"
+                );
+            });
+        }
+    }
+
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in Mix's window.
     pub(super) fn present(
         &self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool,
         timing: Option<PresentTiming>,
     ) {
+        // The frame's own upscaling, when its FidelityFX dispatch made one
+        // (`MIX_METALFX=temporal`): the bridge runs it into its own output and
+        // shows that instead of the plane.
+        if let Some(upscale) = metalfx::take(frame) {
+            self.upscale(&upscale);
+        }
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;

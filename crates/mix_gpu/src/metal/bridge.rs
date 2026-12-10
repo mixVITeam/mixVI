@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 27;
+pub(crate) const ABI: u64 = 28;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -56,6 +56,10 @@ pub(crate) enum Call {
     /// The window's GPU time per pipeline handle (`MIX_GPU_PASS_STATS`).
     PassStats = 21,
     BeginSubmit = 22,
+    /// One frame's MetalFX temporal upscaling, from the title's FidelityFX
+    /// dispatch (`MIX_METALFX=temporal`); kept for that frame's
+    /// [`Call::Present`], which runs it.
+    MetalFxTemporal = 23,
 }
 
 /// The allocations behind `count` handles (a slice in this process's memory)
@@ -258,6 +262,34 @@ pub(crate) struct PresentArgs {
     pub(crate) hud_reap_us: u64,
     pub(crate) hud_pres_us: u64,
     pub(crate) hud_budget_mb: u64,
+}
+
+/// [`Call::MetalFxTemporal`]: one frame's upscaling, as the title handed it over
+/// — its textures at its own render size, and the values the scaler is told.
+/// The output is the library's own. Floats travel as their bits.
+#[repr(C)]
+pub(crate) struct TemporalArgs {
+    pub(crate) color: u64,
+    pub(crate) depth: u64,
+    pub(crate) motion: u64,
+    /// 1x1 `R16Float`, or 0 (the scaler's own auto-exposure, when the title has
+    /// no exposure texture).
+    pub(crate) exposure: u64,
+    /// 0 to 1 per pixel, or 0.
+    pub(crate) reactive: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) jitter_x: u64,
+    pub(crate) jitter_y: u64,
+    pub(crate) motion_scale_x: u64,
+    pub(crate) motion_scale_y: u64,
+    pub(crate) pre_exposure: u64,
+    pub(crate) reset: u64,
+    pub(crate) depth_reversed: u64,
+    /// 0 when the library kept no request: the frame is shown the old way, and
+    /// `err` says why.
+    pub(crate) ok: u64,
+    pub(crate) err: [u8; 128],
 }
 
 #[repr(C)]
