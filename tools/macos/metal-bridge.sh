@@ -29,7 +29,8 @@ build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -DMIXVI_BUILD_COMMIT="\"$build_commit\"" -DMIXVI_BUILD_BRANCH="\"$build_branch\"" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/mix_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework AppKit -framework Foundation <<'OBJC'
+    -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework AppKit \
+    -framework Foundation -framework IOSurface <<'OBJC'
 // The unix side of Mix's Metal backend. Wine calls these entries from
 // mix.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -43,11 +44,13 @@ build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#include <spawn.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
@@ -68,6 +71,7 @@ build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1367,6 +1371,333 @@ static id<MTLTexture> mfx_temp_texture(MTLPixelFormat fmt, NSUInteger w, NSUInte
 static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
         id<MTLTexture> *present_src, id<MTLTexture> target, u64 frame);
 
+
+// ---- the arm64 helper -------------------------------------------------------
+//
+// `MIX_METAL_TEMPORAL_UPSCALE=helper`: the scaler lives in a small arm64 process
+// this one spawns. The in-process route cannot work here: MetalFX's temporal
+// scaler compiles a model the Neural Engine refuses in an x86_64 process under
+// Rosetta, and that refusal blocks for a fixed 4.0 s inside the scaler's first
+// command buffer, which a watchdog then kills (`docs/macos.md`, `MIX_METALFX`).
+// An arm64 process is not refused, so the scaler goes there and the frame
+// crosses as IOSurfaces.
+//
+// The split is CPU-side, one frame at a time: the frame's own command buffer,
+// with the copies into the shared surfaces appended, commits; its completion
+// handler sends one request; the helper encodes and commits the scaler and
+// replies when it completes; this process then encodes and commits the rest of
+// the frame over the result. Measured outside the game at 1280x720 ->
+// 1920x1080: 2.12 ms of GPU bubble a frame, of which the scaler is ~1.5 ms.
+//
+// Only plain colour surfaces can cross: a depth or stencil texture cannot be
+// made from an IOSurface at all ("cannot create compressed, depth, or stencil
+// textures"), so the title's depth is converted to R32Float by a kernel, and
+// that conversion is part of what the split waits for.
+static NSString *const MFX_DEPTH_SOURCE =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void mfx_depth_r32(depth2d<float, access::read> src [[texture(0)]],\n"
+    "                          texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                          uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;\n"
+    "    dst.write(float4(src.read(p), 0.0, 0.0, 1.0), p);\n"
+    "}\n";
+
+struct mfx_helper_msg {
+    uint32_t kind, frame;
+    float jitter_x, jitter_y, pre_exposure;
+    uint32_t reset;
+    uint32_t io_color, io_depth, io_motion, io_out, io_prev;
+    uint32_t width, height, out_width, out_height;
+    uint32_t sig_len, done_len;
+    double sent_ms;
+};
+struct mfx_helper_reply {
+    double encode_ms, gpu_ms, commit_ms, create_ms;
+    uint32_t ok;
+};
+static int mfx_helper_enabled;   // asked for by the switch
+static int mfx_helper_ready;     // spawned, connected, scaler made
+static int mfx_helper_fd = -1;
+static int mfx_helper_said;      // the one line a failure gets
+static pid_t mfx_helper_pid;
+static id<MTLTexture> mfx_helper_color, mfx_helper_depth, mfx_helper_motion, mfx_helper_out;
+static IOSurfaceRef mfx_helper_io_color, mfx_helper_io_depth;
+static IOSurfaceRef mfx_helper_io_motion, mfx_helper_io_out;
+static u64 mfx_helper_w, mfx_helper_h, mfx_helper_ow, mfx_helper_oh, mfx_helper_cfmt;
+static id<MTLComputePipelineState> mfx_helper_depth_pipe;
+static dispatch_semaphore_t mfx_helper_done;
+static _Atomic u64 mfx_helper_frames, mfx_helper_gpu_ns;
+
+static int mfx_helper_rw(int fd, const void *buf, size_t n, int writing)
+{
+    size_t done = 0;
+    while (done < n) {
+        ssize_t got = writing ? write(fd, (const char *)buf + done, n - done)
+                              : read(fd, (char *)buf + done, n - done);
+        if (got <= 0) return 0;
+        done += (size_t)got;
+    }
+    return 1;
+}
+
+// Beside the library: the build writes `mix_metal_helper` next to
+// `mix_metal.so`, and `MIX_METALFX_HELPER` names another.
+static void mfx_helper_path(char *out, size_t size)
+{
+    const char *named = getenv("MIX_METALFX_HELPER");
+    if (named && named[0]) {
+        snprintf(out, size, "%s", named);
+        return;
+    }
+    Dl_info info;
+    if (dladdr((const void *)&mfx_helper_path, &info) && info.dli_fname) {
+        char dir[PATH_MAX];
+        snprintf(dir, sizeof(dir), "%s", info.dli_fname);
+        char *slash = strrchr(dir, '/');
+        if (slash) *slash = '\0';
+        snprintf(out, size, "%s/mix_metal_helper", dir);
+        return;
+    }
+    snprintf(out, size, "mix_metal_helper");
+}
+
+// Says the one line a failure gets, and hands the frame back to the spatial
+// pass, which is what the route would have used without this switch.
+static void mfx_helper_give_up(const char *why)
+{
+    mfx_helper_enabled = 0;
+    mfx_helper_ready = 0;
+    if (mfx_helper_fd >= 0) {
+        close(mfx_helper_fd);
+        mfx_helper_fd = -1;
+    }
+    if (mfx_spatial_ok) mfx_spatial_enabled = 1;
+    if (!mfx_helper_said++) {
+        fprintf(stderr, "mix_metal: MetalFX temporal helper: %s; the spatial pass takes the "
+                "frame from here and this says so once\n", why);
+    }
+}
+
+static IOSurfaceRef mfx_helper_surface(NSUInteger w, NSUInteger h, uint32_t format,
+        NSUInteger bytes_per_element)
+{
+    NSDictionary *spec = @{
+        (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @(bytes_per_element),
+        (id)kIOSurfaceBytesPerRow: @(w * bytes_per_element),
+        (id)kIOSurfaceAllocSize: @(w * h * bytes_per_element),
+        @"IOSurfacePixelFormat": @(format), @"IOSurfaceIsGlobal": @YES,
+    };
+    return IOSurfaceCreate((__bridge CFDictionaryRef)spec);
+}
+
+static id<MTLTexture> mfx_helper_texture(IOSurfaceRef surface, MTLPixelFormat format,
+        NSUInteger w, NSUInteger h)
+{
+    if (!surface) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+    if (texture) make_resident(texture);
+    return texture;
+}
+
+// Spawns the helper, connects, and makes the scaler in it. False, having given
+// up, on anything that goes wrong.
+static int mfx_helper_start(void)
+{
+    char path[PATH_MAX];
+    mfx_helper_path(path, sizeof(path));
+    if (access(path, X_OK) != 0) {
+        mfx_helper_give_up("no helper beside the library (mix_metal_helper), and MIX_METALFX_HELPER "
+                           "names none");
+        return 0;
+    }
+    const char *tmp = getenv("TMPDIR");
+    char socket_path[PATH_MAX];
+    snprintf(socket_path, sizeof(socket_path), "%s/mix-metal-helper-%d.sock",
+             (tmp && tmp[0]) ? tmp : "/tmp", (int)getpid());
+    unlink(socket_path);
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0);
+    char *argv[] = { path, socket_path, NULL };
+    extern char **environ;
+    int spawned = posix_spawn(&mfx_helper_pid, path, NULL, &actions, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (spawned != 0) {
+        mfx_helper_give_up("the helper would not start");
+        return 0;
+    }
+    int fd = -1;
+    for (int tries = 0; tries < 100; tries++) {
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) break;
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", socket_path);
+        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) break;
+        close(fd);
+        fd = -1;
+        struct timespec pause = { 0, 5 * 1000 * 1000 };
+        nanosleep(&pause, NULL);
+    }
+    unlink(socket_path);
+    if (fd < 0) {
+        mfx_helper_give_up("the helper never took the socket");
+        return 0;
+    }
+    mfx_helper_fd = fd;
+    mfx_helper_done = dispatch_semaphore_create(0);
+    if (!mfx_helper_depth_pipe) {
+        NSError *error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:MFX_DEPTH_SOURCE options:nil error:&error];
+        id<MTLFunction> function = library ? [library newFunctionWithName:@"mfx_depth_r32"] : nil;
+        if (function)
+            mfx_helper_depth_pipe = [device newComputePipelineStateWithFunction:function error:&error];
+        if (!mfx_helper_depth_pipe) {
+            mfx_helper_give_up("the depth conversion kernel would not build");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The shared surfaces for this frame's sizes, and the scaler in the helper.
+static int mfx_helper_surfaces(id<MTLTexture> color, NSUInteger ow, NSUInteger oh)
+{
+    NSUInteger w = color.width, h = color.height;
+    if (mfx_helper_ready && mfx_helper_w == w && mfx_helper_h == h &&
+        mfx_helper_cfmt == (u64)color.pixelFormat && mfx_helper_out)
+        return 1;
+    mfx_helper_io_color = mfx_helper_surface(w, h, 'RGBA', 8);
+    mfx_helper_io_motion = mfx_helper_surface(w, h, 'RGf2', 4);
+    mfx_helper_io_depth = mfx_helper_surface(w, h, 'L00f', 4);
+    mfx_helper_color = mfx_helper_texture(mfx_helper_io_color, MTLPixelFormatRGBA16Float, w, h);
+    mfx_helper_motion = mfx_helper_texture(mfx_helper_io_motion, MTLPixelFormatRG16Float, w, h);
+    mfx_helper_depth = mfx_helper_texture(mfx_helper_io_depth, MTLPixelFormatR32Float, w, h);
+    if (!ow || !oh) { ow = w; oh = h; }
+    mfx_helper_io_out = mfx_helper_surface(ow, oh, 'BGRA', 4);
+    mfx_helper_out = mfx_helper_texture(mfx_helper_io_out, MTLPixelFormatBGRA8Unorm, ow, oh);
+    if (!mfx_helper_color || !mfx_helper_motion || !mfx_helper_depth || !mfx_helper_out) {
+        mfx_helper_give_up("the shared surfaces would not be made");
+        return 0;
+    }
+    struct mfx_helper_msg m;
+    memset(&m, 0, sizeof(m));
+    m.kind = 1;
+    m.io_color = IOSurfaceGetID(mfx_helper_io_color);
+    m.io_depth = IOSurfaceGetID(mfx_helper_io_depth);
+    m.io_motion = IOSurfaceGetID(mfx_helper_io_motion);
+    m.io_out = IOSurfaceGetID(mfx_helper_io_out);
+    m.width = (uint32_t)w; m.height = (uint32_t)h;
+    m.out_width = (uint32_t)ow; m.out_height = (uint32_t)oh;
+    if (!mfx_helper_rw(mfx_helper_fd, &m, sizeof(m), 1)) {
+        mfx_helper_give_up("the helper took no init message");
+        return 0;
+    }
+    struct mfx_helper_reply reply;
+    memset(&reply, 0, sizeof(reply));
+    if (!mfx_helper_rw(mfx_helper_fd, &reply, sizeof(reply), 0) || !reply.ok) {
+        mfx_helper_give_up("the helper could not make its scaler");
+        return 0;
+    }
+    mfx_helper_w = w; mfx_helper_h = h; mfx_helper_ow = ow; mfx_helper_oh = oh;
+    mfx_helper_cfmt = (u64)color.pixelFormat;
+    mfx_helper_ready = 1;
+    fprintf(stderr, "mix_metal: MetalFX temporal helper ready (%lux%lu -> %lux%lu, scaler in the "
+            "helper in %.0f ms)\n", (unsigned long)w, (unsigned long)h,
+            (unsigned long)ow, (unsigned long)oh, reply.create_ms);
+    return 1;
+}
+
+// One frame: the copies into the shared surfaces go into the frame's own command
+// buffer, whose completion sends the request; the reply comes back when the
+// helper's scaler command buffer has finished, and the rest of the frame is
+// encoded after it.
+static int mfx_helper_frame(id<MTLCommandBuffer> *commands, id<MTLTexture> *present_src,
+        id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion,
+        id<MTLTexture> target, float jitter_x, float jitter_y, float pre_exposure,
+        int reset, u64 frame)
+{
+    if (!mfx_helper_ready && !mfx_helper_start()) return 0;
+    if (!mfx_helper_surfaces(color, target.width, target.height)) return 0;
+    if (color.pixelFormat != MTLPixelFormatRGBA16Float ||
+        motion.pixelFormat != MTLPixelFormatRG16Float ||
+        depth.pixelFormat != MTLPixelFormatDepth32Float_Stencil8) {
+        mfx_helper_give_up("the title's colour, motion or depth format is not one this handoff "
+                           "knows");
+        return 0;
+    }
+    id<MTLCommandBuffer> commands_now = *commands;
+    if (!commands_now) {
+        mfx_helper_give_up("there was no command buffer to split");
+        return 0;
+    }
+    id<MTLBlitCommandEncoder> blit = [commands_now blitCommandEncoder];
+    [blit copyFromTexture:color sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(color.width, color.height, 1)
+                toTexture:mfx_helper_color destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit copyFromTexture:motion sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(motion.width, motion.height, 1)
+                toTexture:mfx_helper_motion destinationSlice:0 destinationLevel:0
+       destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit endEncoding];
+    id<MTLComputeCommandEncoder> convert = [commands_now computeCommandEncoder];
+    [convert setComputePipelineState:mfx_helper_depth_pipe];
+    [convert setTexture:depth atIndex:0];
+    [convert setTexture:mfx_helper_depth atIndex:1];
+    NSUInteger tw = 16, th = 16;
+    [convert dispatchThreads:MTLSizeMake(color.width, color.height, 1)
+       threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+    [convert endEncoding];
+    struct mfx_helper_msg m;
+    memset(&m, 0, sizeof(m));
+    m.kind = 2;
+    m.frame = (uint32_t)frame;
+    m.jitter_x = jitter_x; m.jitter_y = jitter_y;
+    m.pre_exposure = pre_exposure;
+    m.reset = reset ? 1 : 0;
+    m.sent_ms = (double)now_ns() / 1e6;
+    dispatch_semaphore_t done = mfx_helper_done;
+    [commands_now addCompletedHandler:^(id<MTLCommandBuffer> finished) {
+        if (finished.status != MTLCommandBufferStatusCompleted) {
+            dispatch_semaphore_signal(done);
+            return;
+        }
+        struct mfx_helper_reply reply;
+        memset(&reply, 0, sizeof(reply));
+        if (mfx_helper_rw(mfx_helper_fd, &m, sizeof(m), 1) &&
+            mfx_helper_rw(mfx_helper_fd, &reply, sizeof(reply), 0) && reply.ok) {
+            atomic_fetch_add(&mfx_helper_frames, 1);
+            atomic_fetch_add(&mfx_helper_gpu_ns, (u64)(reply.gpu_ms * 1e6));
+        }
+        dispatch_semaphore_signal(done);
+    }];
+    [commands_now commit];
+    if (dispatch_semaphore_wait(mfx_helper_done,
+            dispatch_time(DISPATCH_TIME_NOW, 2000ll * 1000 * 1000)) != 0) {
+        mfx_helper_give_up("the helper did not answer in 2 s");
+        *commands = [queue commandBuffer];
+        return 0;
+    }
+    if (!mfx_helper_ready) {
+        *commands = [queue commandBuffer];
+        return 0;
+    }
+    *commands = [queue commandBuffer];
+    if (labels_enabled() && *commands) (*commands).label = @"present";
+    *present_src = mfx_helper_out;
+    return 1;
+}
+
 static void mfx_init(void)
 {
     if ([MTLFXSpatialScalerDescriptor class])
@@ -1383,7 +1714,11 @@ static void mfx_init(void)
     const char *tu = getenv("MIX_METAL_TEMPORAL_UPSCALE");
     int tu_on = tu && (strcmp(tu, "1") == 0 || strcasecmp(tu, "on") == 0 ||
                        strcasecmp(tu, "temporal") == 0);
-    mfx_temporal_enabled = mfx_temporal_ok &&
+    // `helper`: the scaler in an arm64 process, which is the only way it runs
+    // here at all (see the block above). Its own name, so `1` keeps meaning the
+    // in-process route that refuses itself in a translated process.
+    mfx_helper_enabled = tu && strcasecmp(tu, "helper") == 0;
+    mfx_temporal_enabled = !mfx_helper_enabled && mfx_temporal_ok &&
         (tu_on || (mode && strcasecmp(mode, "temporal") == 0));
     const char *trace = getenv("MIX_METALFX_TRACE");
     mfx_trace = trace && strcmp(trace, "1") == 0;
@@ -1398,7 +1733,11 @@ static void mfx_init(void)
             fprintf(stderr, "mix_metal: MIX_METALFX_OUTPUT expects WxH (max 4096)\n");
         }
     }
-    if (mfx_temporal_enabled) {
+    if (mfx_helper_enabled) {
+        fprintf(stderr, "mix_metal: MetalFX temporal in an arm64 helper (output=%lux%lu)\n",
+                (unsigned long)mfx_drawable_size.width,
+                (unsigned long)mfx_drawable_size.height);
+    } else if (mfx_temporal_enabled) {
         fprintf(stderr, "mix_metal: MetalFX temporal enabled (supported=%d, output=%lux%lu)\n",
                 mfx_temporal_ok, (unsigned long)mfx_drawable_size.width,
                 (unsigned long)mfx_drawable_size.height);
@@ -3564,7 +3903,7 @@ static NTSTATUS present(void *p)
         // plane it hands over is never filled: the picture is the temporal
         // scaler's own output, and the spatial pass below does not run over it.
         int did_temporal = 0;
-        if (mfx_temporal_enabled && pipeline && commands) {
+        if ((mfx_temporal_enabled || mfx_helper_enabled) && pipeline && commands) {
             did_temporal = mfx_temporal_frame(&commands, &present_src, target, a->frame);
         }
         if (!did_temporal && mfx_spatial_enabled && pipeline && present_src &&
@@ -4107,6 +4446,21 @@ static void report_refused_wrap(u64 va, u64 len)
 static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
         id<MTLTexture> *present_src, id<MTLTexture> target, u64 frame)
 {
+    if (mfx_helper_enabled) {
+        int ok = mfx_temporal_waiting_ok && mfx_temporal_waiting.frame == frame;
+        mfx_temporal_waiting_ok = 0;
+        id<MTLTexture> hcolor = ok && mfx_temporal_waiting.color ? OBJ(mfx_temporal_waiting.color) : nil;
+        id<MTLTexture> hdepth = ok && mfx_temporal_waiting.depth ? OBJ(mfx_temporal_waiting.depth) : nil;
+        id<MTLTexture> hmotion = ok && mfx_temporal_waiting.motion ? OBJ(mfx_temporal_waiting.motion) : nil;
+        if (!hcolor || !hdepth || !hmotion) return 0;
+        int reset = mfx_temporal_fresh || mfx_temporal_waiting.reset;
+        mfx_temporal_fresh = 0;
+        int ran = mfx_helper_frame(commands, present_src, hcolor, hdepth, hmotion, target,
+                mfx_f32(mfx_temporal_waiting.jitter_x), mfx_f32(mfx_temporal_waiting.jitter_y),
+                mfx_f32(mfx_temporal_waiting.pre_exposure), reset, frame);
+        if (ran) mfx_temporal_have_picture = 1;
+        return ran;
+    }
     int wanted = mfx_temporal_waiting_ok && mfx_temporal_waiting.frame == frame;
     mfx_temporal_waiting_ok = 0;
     if (!wanted && mfx_temporal_waiting.frame && mfx_temporal_waiting.frame != frame) {
@@ -8438,6 +8792,169 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null
+
+
+# The arm64 half of `MIX_METAL_TEMPORAL_UPSCALE=helper`: a small process that
+# owns one MTLFXTemporalScaler, which no x86_64 process can make (the Neural
+# Engine refuses the model compile under Rosetta). The bridge spawns it and
+# drives it over a unix socket, one frame at a time.
+helper="$out/x86_64-unix/mix_metal_helper"
+helper_tmp="$helper.tmp.$$"
+trap 'rm -f "$so_tmp" "$dll_tmp" "$helper_tmp"' EXIT
+/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -Wall \
+    -framework Metal -framework MetalFX -framework Foundation -framework IOSurface \
+    -o "$helper_tmp" -x objective-c - <<'OBJCH'
+// The scaler lives here because an arm64 process is not refused the Neural
+// Engine's model compile. Everything else about the handoff is the bridge's:
+// this reads one request struct, scales, and answers when the GPU is done.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+#import <IOSurface/IOSurface.h>
+#include <mach/mach_time.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <stdio.h>
+#include <string.h>
+
+struct msg {
+    uint32_t kind, frame;
+    float jitter_x, jitter_y, pre_exposure;
+    uint32_t reset;
+    uint32_t io_color, io_depth, io_motion, io_out, io_prev;
+    uint32_t width, height, out_width, out_height;
+    uint32_t sig_len, done_len;
+    double sent_ms;
+};
+struct reply { double encode_ms, gpu_ms, commit_ms, create_ms; uint32_t ok; };
+
+static int read_full(int fd, void *buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, (char *)buf + got, n - got);
+        if (r <= 0) return 0;
+        got += (size_t)r;
+    }
+    return 1;
+}
+static int write_full(int fd, const void *buf, size_t n) {
+    size_t put = 0;
+    while (put < n) {
+        ssize_t w = write(fd, (const char *)buf + put, n - put);
+        if (w <= 0) return 0;
+        put += (size_t)w;
+    }
+    return 1;
+}
+static id<MTLTexture> from_io(id<MTLDevice> device, IOSurfaceRef surface, MTLPixelFormat format,
+        NSUInteger w, NSUInteger h) {
+    if (!surface) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    td.storageMode = MTLStorageModeShared;
+    return [device newTextureWithDescriptor:td iosurface:surface plane:0];
+}
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        if (argc < 2) return 2;
+        int server = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (server < 0) return 2;
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", argv[1]);
+        unlink(argv[1]);
+        if (bind(server, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 2;
+        if (listen(server, 1) != 0) return 2;
+        int fd = accept(server, NULL, NULL);
+        if (fd < 0) return 2;
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> queue = device ? [device newCommandQueue] : nil;
+        if (!queue) return 3;
+        id<MTLTexture> color = nil, depth = nil, motion = nil, out = nil;
+        id<MTLFXTemporalScaler> scaler = nil;
+        for (;;) {
+            struct msg m;
+            if (!read_full(fd, &m, sizeof(m))) break;
+            if (m.kind == 3) break;
+            if (m.kind == 1) {
+                color = from_io(device, IOSurfaceLookup(m.io_color), MTLPixelFormatRGBA16Float,
+                        m.width, m.height);
+                depth = from_io(device, IOSurfaceLookup(m.io_depth), MTLPixelFormatR32Float,
+                        m.width, m.height);
+                motion = from_io(device, IOSurfaceLookup(m.io_motion), MTLPixelFormatRG16Float,
+                        m.width, m.height);
+                out = from_io(device, IOSurfaceLookup(m.io_out), MTLPixelFormatBGRA8Unorm,
+                        m.out_width, m.out_height);
+                struct reply r;
+                memset(&r, 0, sizeof(r));
+                if (color && depth && motion && out) {
+                    uint64_t start = mach_absolute_time();
+                    MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+                    desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
+                    desc.depthTextureFormat = MTLPixelFormatR32Float;
+                    desc.motionTextureFormat = MTLPixelFormatRG16Float;
+                    desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+                    desc.inputWidth = m.width;
+                    desc.inputHeight = m.height;
+                    desc.outputWidth = m.out_width;
+                    desc.outputHeight = m.out_height;
+                    desc.autoExposureEnabled = YES;
+                    desc.requiresSynchronousInitialization = YES;
+                    scaler = [desc newTemporalScalerWithDevice:device];
+                    mach_timebase_info_data_t tb;
+                    mach_timebase_info(&tb);
+                    r.create_ms = (double)(mach_absolute_time() - start) *
+                        (double)tb.numer / (double)tb.denom / 1e6;
+                }
+                r.ok = scaler ? 1 : 0;
+                if (!write_full(fd, &r, sizeof(r))) break;
+                if (!scaler) break;
+                continue;
+            }
+            if (m.kind == 2 && scaler) {
+                uint64_t start = mach_absolute_time();
+                scaler.colorTexture = color;
+                scaler.depthTexture = depth;
+                scaler.motionTexture = motion;
+                scaler.outputTexture = out;
+                scaler.jitterOffsetX = m.jitter_x;
+                scaler.jitterOffsetY = m.jitter_y;
+                scaler.preExposure = m.pre_exposure;
+                scaler.reset = m.reset ? YES : NO;
+                scaler.motionVectorScaleX = (float)m.width;
+                scaler.motionVectorScaleY = (float)m.height;
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                [scaler encodeToCommandBuffer:commands];
+                [commands commit];
+                [commands waitUntilCompleted];
+                struct reply r;
+                memset(&r, 0, sizeof(r));
+                mach_timebase_info_data_t tb;
+                mach_timebase_info(&tb);
+                r.encode_ms = (double)(mach_absolute_time() - start) *
+                    (double)tb.numer / (double)tb.denom / 1e6;
+                r.gpu_ms = (commands.GPUStartTime > 0 && commands.GPUEndTime > 0)
+                    ? (commands.GPUEndTime - commands.GPUStartTime) * 1000.0 : -1;
+                r.ok = commands.status == MTLCommandBufferStatusCompleted ? 1 : 0;
+                scaler.colorTexture = nil;
+                scaler.depthTexture = nil;
+                scaler.motionTexture = nil;
+                scaler.outputTexture = nil;
+                if (!write_full(fd, &r, sizeof(r))) break;
+                if (!r.ok) break;
+            }
+        }
+        close(fd);
+        close(server);
+    }
+    return 0;
+}
+OBJCH
+mv -f "$helper_tmp" "$helper"
 
 "$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
