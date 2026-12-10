@@ -18,6 +18,7 @@
 //! `kind` 2 ([`crate::queue::kind`]). Only the compute queue is ever a
 //! candidate for a queue of its own.
 
+use std::ffi::OsStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -44,7 +45,7 @@ pub(super) const NO_EDGE: (u8, u64) = (MAIN, 0);
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("MIX_METAL_ASYNC_QUEUE").is_ok_and(|v| !v.is_empty() && v.trim() != "0");
+        let on = parse_on(std::env::var_os("MIX_METAL_ASYNC_QUEUE").as_deref());
         if on {
             tracing::info!(
                 "MIX_METAL_ASYNC_QUEUE=1: the title's compute queue runs on a command queue of its own, \
@@ -53,6 +54,18 @@ pub(super) fn on() -> bool {
         }
         on
     })
+}
+
+/// Whether `MIX_METAL_ASYNC_QUEUE`'s value turns the compute queue's own command
+/// queue on: set, not empty, and not `0` - exactly what the bridge's
+/// `async_queue_on` tests (`v && v[0] && strcmp(v, "0") != 0`), so the two sides
+/// cannot read one value differently. They must not: the bridge writes the
+/// compute queue's completion word only when its answer is on, and a value that
+/// somehow read as on here and off there would pay a compute entry on the main
+/// queue's watermark while the GPU still ran it - the ring slot and the pinned
+/// resources released under the command buffer.
+pub(super) fn parse_on(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// The one dependency a submission on `waiter`'s class must state, because its
@@ -370,6 +383,20 @@ mod tests {
         });
         assert_eq!(c[usize::from(COMPUTE)][Count::Segments as usize], 3);
         assert_eq!(counts(false), [[0; Count::Last as usize]; CLASSES]);
+    }
+
+    /// The switch is read exactly as the bridge's `async_queue_on` reads it: a
+    /// value the two sides disagree about would have Rust settle a compute entry
+    /// on the main queue's watermark while the bridge ran it on the other queue.
+    #[test]
+    fn the_switch_is_read_as_the_bridge_reads_it() {
+        assert!(!parse_on(None), "unset");
+        assert!(!parse_on(Some(OsStr::new(""))), "empty, as in C: `v[0]` is 0");
+        assert!(!parse_on(Some(OsStr::new("0"))));
+        assert!(parse_on(Some(OsStr::new("1"))));
+        assert!(parse_on(Some(OsStr::new("true"))));
+        assert!(parse_on(Some(OsStr::new(" 0"))), "the bridge compares the whole value");
+        assert!(parse_on(Some(OsStr::new("0 "))));
     }
 
     /// A `Signal` the compute queue's head met in the air orders the compute
