@@ -286,7 +286,12 @@ impl CompletionState {
     /// says it finished (`MIX_METAL_ASYNC_QUEUE=1`: the compute queue's serials
     /// are not behind the main queue's), and the head that is not finished
     /// holds everything behind it, as one command queue always did.
-    fn take_ready(&mut self, finished: [u64; asyncq::CLASSES], ordered: bool) -> Vec<Owed> {
+    fn take_ready(
+        &mut self,
+        finished: [u64; asyncq::CLASSES],
+        committed: [u64; asyncq::CLASSES],
+        ordered: bool,
+    ) -> Vec<Owed> {
         if ordered && self.paying {
             return Vec::new();
         }
@@ -295,7 +300,7 @@ impl CompletionState {
             let pay = self.owed.front().is_some_and(|(serial, owed)| {
                 // With one command queue, every serial is the main queue's:
                 // the class is remapped before the watermark is read.
-                asyncq::finished_at(finished, asyncq::settled_class(owed.queue), *serial)
+                asyncq::finished_at(finished, committed, asyncq::settled_class(owed.queue), *serial)
             });
             if !pay {
                 break;
@@ -306,8 +311,14 @@ impl CompletionState {
         ready
     }
 
-    fn take_immediate(&mut self, finished: [u64; asyncq::CLASSES], ordered: bool, class: u8) -> bool {
-        if self.paying || !can_pay_immediately(&self.owed, finished, self.last, class) {
+    fn take_immediate(
+        &mut self,
+        finished: [u64; asyncq::CLASSES],
+        committed: [u64; asyncq::CLASSES],
+        ordered: bool,
+        class: u8,
+    ) -> bool {
+        if self.paying || !can_pay_immediately(&self.owed, finished, committed, self.last, class) {
             return false;
         }
         self.paying = ordered;
@@ -730,7 +741,11 @@ fn complete() -> bool {
     advance_finished_tokens();
     let done = m.finished();
     let ordered = order_completion();
-    let finished = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).take_ready(done, ordered);
+    let committed = LAST_SERIAL.all();
+    let finished = COMPLETION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_ready(done, committed, ordered);
     if finished.is_empty() {
         return false;
     }
@@ -1949,7 +1964,7 @@ fn workers() {
                                 // No serial of its own: the frame's last commit,
                                 // which no class owns ([`asyncq::ANY`]).
                                 owed.queue = asyncq::ANY;
-                                let p = if c.take_immediate(m.finished(), ordered, asyncq::ANY) {
+                                let p = if c.take_immediate(m.finished(), LAST_SERIAL.all(), ordered, asyncq::ANY) {
                                     Some(owed)
                                 } else {
                                     owe(&mut c.owed, last, owed);
@@ -2183,7 +2198,7 @@ fn workers() {
                             let committed = LAST_SERIAL.last(queue);
                             let (last, class) =
                                 if committed == 0 { (c.last, asyncq::ANY) } else { (committed, queue) };
-                            if c.take_immediate(m.finished(), ordered, class) {
+                            if c.take_immediate(m.finished(), LAST_SERIAL.all(), ordered, class) {
                                 true
                             } else {
                                 owe(
@@ -2302,10 +2317,11 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
 fn can_pay_immediately(
     owed: &VecDeque<(u64, Owed)>,
     finished: [u64; asyncq::CLASSES],
+    committed: [u64; asyncq::CLASSES],
     last: u64,
     class: u8,
 ) -> bool {
-    owed.is_empty() && asyncq::finished_at(finished, asyncq::settled_class(class), last)
+    owed.is_empty() && asyncq::finished_at(finished, committed, asyncq::settled_class(class), last)
 }
 
 #[cfg(test)]
@@ -2341,16 +2357,16 @@ mod tests {
     #[test]
     fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
         let mut owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, [5, 0], 5, asyncq::MAIN));
-        assert!(!can_pay_immediately(&owed, [4, 0], 5, asyncq::MAIN));
+        assert!(can_pay_immediately(&owed, [5, 0], [5, 0], 5, asyncq::MAIN));
+        assert!(!can_pay_immediately(&owed, [4, 0], [4, 0], 5, asyncq::MAIN));
 
         // Even once GPU completed >= last, queued unpaid writes/signals must go first.
         owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        assert!(!can_pay_immediately(&owed, [5, 0], 5, asyncq::MAIN));
-        assert!(!can_pay_immediately(&owed, [99, 0], 5, asyncq::MAIN));
+        assert!(!can_pay_immediately(&owed, [5, 0], [5, 0], 5, asyncq::MAIN));
+        assert!(!can_pay_immediately(&owed, [99, 0], [99, 0], 5, asyncq::MAIN));
 
         owed.pop_front();
-        assert!(can_pay_immediately(&owed, [5, 0], 5, asyncq::MAIN));
+        assert!(can_pay_immediately(&owed, [5, 0], [5, 0], 5, asyncq::MAIN));
     }
 
     /// An empty batch or a fence `Signal` pays inline when the class it belongs
@@ -2359,27 +2375,27 @@ mod tests {
     #[test]
     fn an_entry_pays_on_its_own_class_watermark() {
         let owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, [100, 99], 100, asyncq::MAIN));
+        assert!(can_pay_immediately(&owed, [100, 99], [100, 99], 100, asyncq::MAIN));
         assert!(
-            can_pay_immediately(&owed, [100, 99], 100, asyncq::COMPUTE),
+            can_pay_immediately(&owed, [100, 99], [100, 99], 100, asyncq::COMPUTE),
             "one command queue: the main queue's watermark is the compute queue's"
         );
-        assert!(!can_pay_immediately(&owed, [98, 101], 100, asyncq::MAIN));
+        assert!(!can_pay_immediately(&owed, [98, 101], [98, 101], 100, asyncq::MAIN));
     }
 
     #[test]
     fn ordered_completion_waits_for_a_caller_applying_earlier_entries() {
         let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
         owe(&mut c.owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        let first = c.take_ready([5, 0], true);
+        let first = c.take_ready([5, 0], [5, 0], true);
         assert_eq!(first[0].signals, [(1, 10)]);
         assert!(c.owed.is_empty() && c.paying);
-        assert!(!c.take_immediate([5, 0], true, asyncq::MAIN));
+        assert!(!c.take_immediate([5, 0], [5, 0], true, asyncq::MAIN));
 
         owe(&mut c.owed, 6, Owed { signals: vec![(1, 20)], ..Default::default() });
-        assert!(c.take_ready([6, 0], true).is_empty());
+        assert!(c.take_ready([6, 0], [6, 0], true).is_empty());
         c.paying = false;
-        let next = c.take_ready([6, 0], true);
+        let next = c.take_ready([6, 0], [6, 0], true);
         assert_eq!(next[0].signals, [(1, 20)]);
     }
 
@@ -2396,10 +2412,10 @@ mod tests {
         );
         owe(&mut c.owed, 9, Owed { signals: vec![(1, 9)], ..Default::default() });
         // The main queue has finished 9; the compute queue has finished nothing.
-        assert!(c.take_ready([9, 0], true).is_empty());
+        assert!(c.take_ready([9, 0], [9, 0], true).is_empty());
         // The compute queue reaching 7 pays it, and then the main entry behind
         // it, which was finished already.
-        let paid = c.take_ready([9, 7], true);
+        let paid = c.take_ready([9, 7], [9, 7], true);
         assert_eq!(paid.len(), 2);
         assert_eq!(paid[0].signals, [(1, 7)]);
         assert_eq!(paid[1].signals, [(1, 9)]);
@@ -2413,10 +2429,10 @@ mod tests {
         let entry = || Owed { queue: asyncq::ANY, signals: vec![(1, 50)], ..Default::default() };
         let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
         owe(&mut c.owed, 50, entry());
-        assert_eq!(c.take_ready([60, 0], true).len(), 1);
+        assert_eq!(c.take_ready([60, 0], [60, 0], true).len(), 1);
         let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
         owe(&mut c.owed, 50, entry());
-        assert!(c.take_ready([49, 0], true).is_empty(), "the main queue has not reached it");
+        assert!(c.take_ready([49, 0], [49, 0], true).is_empty(), "the main queue has not reached it");
     }
 
     /// A main queue entry is not held up by the compute queue's watermark: its
@@ -2425,6 +2441,6 @@ mod tests {
     fn a_main_entry_is_paid_by_the_main_watermark_alone() {
         let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
         owe(&mut c.owed, 4, Owed { signals: vec![(1, 4)], ..Default::default() });
-        assert_eq!(c.take_ready([4, 0], true).len(), 1);
+        assert_eq!(c.take_ready([4, 0], [4, 0], true).len(), 1);
     }
 }

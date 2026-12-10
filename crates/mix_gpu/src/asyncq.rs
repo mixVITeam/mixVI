@@ -133,6 +133,12 @@ impl Committed {
     pub(super) fn last(&self, class: u8) -> u64 {
         self.0[usize::from(settled_class(class))].load(Ordering::Acquire)
     }
+
+    /// What each class has committed, as [`settled_in`] reads it: a class still
+    /// at 0 has never committed, so it holds nothing back.
+    pub(super) fn all(&self) -> [u64; CLASSES] {
+        std::array::from_fn(|c| self.0[c].load(Ordering::Acquire))
+    }
 }
 
 /// The class of the queue that signalled each of a fence's values: whether a
@@ -186,11 +192,29 @@ pub(super) fn settled_class(class: u8) -> u8 {
 pub(super) const ANY: u8 = u8::MAX;
 
 /// Whether `serial`, committed to `class`, has finished, given what each class
-/// has finished. A serial's own class is the only one that can say; a serial
-/// with no class ([`ANY`]) needs every class to have passed it.
-pub(super) fn finished_at(finished: [u64; CLASSES], class: u8, serial: u64) -> bool {
+/// has finished and what each has committed. A serial's own class is the only
+/// one that can say; a serial with no class ([`ANY`]) needs every class that
+/// has committed anything to have passed it.
+pub(super) fn finished_at(
+    finished: [u64; CLASSES],
+    committed: [u64; CLASSES],
+    class: u8,
+    serial: u64,
+) -> bool {
+    finished_at_in(on(), finished, committed, class, serial)
+}
+
+/// [`finished_at`], with the switch's answer passed in so a test can ask about
+/// two command queues on a host that has none.
+pub(super) fn finished_at_in(
+    two_queues: bool,
+    finished: [u64; CLASSES],
+    committed: [u64; CLASSES],
+    class: u8,
+    serial: u64,
+) -> bool {
     if class == ANY {
-        return settled(finished) >= serial;
+        return settled_in(two_queues, finished, committed) >= serial;
     }
     finished
         .get(usize::from(class))
@@ -198,13 +222,26 @@ pub(super) fn finished_at(finished: [u64; CLASSES], class: u8, serial: u64) -> b
 }
 
 /// The highest serial every class has finished: work at or below it is done
-/// whichever queue ran it. With the compute queue sharing the one command queue
-/// the main queue's watermark is that serial, so this is one number again.
-pub(super) fn settled(finished: [u64; CLASSES]) -> u64 {
-    if !on() {
+/// whichever queue ran it. The switch's answer is passed in ([`on()`] at every
+/// caller), so a host test can ask about two command queues it has none of.
+///
+/// A class that has committed nothing has nothing outstanding, so it holds
+/// nothing back - the rule the bridge's `settled_serial` was given
+/// (`tools/macos/metal-bridge.sh`). A title that never submits on its compute
+/// queue leaves that watermark at 0 for the whole run, and taking it into the
+/// minimum would pay no entry that borrows the frame's last commit ([`ANY`]),
+/// ever: the completion deque would stop at the first one.
+pub(super) fn settled_in(two_queues: bool, finished: [u64; CLASSES], committed: [u64; CLASSES]) -> u64 {
+    if !two_queues {
         return finished[usize::from(MAIN)];
     }
-    finished.iter().copied().min().unwrap_or(0)
+    let mut at = finished[usize::from(MAIN)];
+    for class in 1..CLASSES {
+        if committed[class] != 0 {
+            at = at.min(finished[class]);
+        }
+    }
+    at
 }
 
 /// What is counted per class, since the last report.
@@ -351,22 +388,28 @@ mod tests {
     #[test]
     fn a_serial_finishes_on_its_own_class_only() {
         let finished = [9, 4];
-        assert!(finished_at(finished, MAIN, 9));
-        assert!(finished_at(finished, MAIN, 4));
-        assert!(!finished_at(finished, MAIN, 10));
-        assert!(finished_at(finished, COMPUTE, 4));
-        assert!(!finished_at(finished, COMPUTE, 5), "the main queue's 9 does not carry it");
-        assert!(!finished_at(finished, COMPUTE, 9));
+        let committed = [9, 4];
+        assert!(finished_at(finished, committed, MAIN, 9));
+        assert!(finished_at(finished, committed, MAIN, 4));
+        assert!(!finished_at(finished, committed, MAIN, 10));
+        assert!(finished_at(finished, committed, COMPUTE, 4));
+        assert!(!finished_at(finished, committed, COMPUTE, 5), "the main queue's 9 does not carry it");
+        assert!(!finished_at(finished, committed, COMPUTE, 9));
     }
 
-    /// What both classes have finished: the lower of the two, so reuse of a
-    /// ring slot is judged by the slower queue.
+    /// What every class that has committed anything has finished: the lower of
+    /// those, so a borrowed serial is judged by the slower queue - and a queue
+    /// that has committed nothing is not one of them, which is the whole of
+    /// [`settled_in`]'s rule.
     #[test]
     fn settled_is_what_every_class_finished() {
         assert!(!on(), "the tests run without MIX_METAL_ASYNC_QUEUE");
-        assert_eq!(settled([9, 4]), 9, "one command queue: the main queue's watermark");
-        assert_eq!(settled([4, 9]), 4);
-        assert_eq!(settled([0, 9]), 0);
+        assert_eq!(settled_in(false, [9, 4], [9, 4]), 9, "one command queue: the main queue's watermark");
+        assert_eq!(settled_in(false, [4, 9], [4, 9]), 4);
+        assert_eq!(settled_in(false, [0, 9], [0, 9]), 0);
+        assert_eq!(settled_in(true, [9, 4], [9, 4]), 4, "two command queues: the slower one");
+        assert_eq!(settled_in(true, [9, 0], [9, 0]), 9, "the compute queue never committed");
+        assert_eq!(settled_in(true, [9, 0], [9, 7]), 0, "it has now, and is still at 0");
     }
 
     /// A count lands on its own class only, and clearing empties every row.
@@ -419,10 +462,41 @@ mod tests {
     fn a_borrowed_serial_is_paid_by_what_every_class_finished() {
         assert_eq!(ANY, u8::MAX);
         assert!(!on(), "the tests run without MIX_METAL_ASYNC_QUEUE");
-        assert!(finished_at([60, 0], ANY, 50));
-        assert!(finished_at([50, 0], ANY, 50), "at the serial, not past it");
-        assert!(!finished_at([49, 0], ANY, 50));
-        assert!(!finished_at([49, 60], ANY, 50), "one command queue: the compute watermark is not read");
+        assert!(finished_at([60, 0], [60, 0], ANY, 50));
+        assert!(finished_at([50, 0], [50, 0], ANY, 50), "at the serial, not past it");
+        assert!(!finished_at([49, 0], [49, 0], ANY, 50));
+        assert!(
+            !finished_at([49, 60], [49, 60], ANY, 50),
+            "one command queue: the compute watermark is not read"
+        );
+    }
+
+    /// A compute class that has committed nothing holds nothing back, with the
+    /// compute queue on its own command queue too: this title never submits on
+    /// it (`metal async queues` prints only when a window had compute pieces),
+    /// so its watermark stays at 0 for the whole run, and a borrowed serial
+    /// that waited for it would never be paid - the entry would sit at the head
+    /// of the completion deque and the title's fence `Signal` behind it would
+    /// wait for the completion thread's poll, every frame. The bridge settled
+    /// this for its own ring (`settled_serial`, `mac: settle a compute class
+    /// that never commits anything`); this is the port's pay gate asking the
+    /// same question.
+    #[test]
+    fn a_compute_class_that_never_commits_holds_nothing_back() {
+        // Two command queues, and the compute one has never committed.
+        assert_eq!(
+            settled_in(true, [60, 0], [60, 0]),
+            60,
+            "the compute queue committed nothing, so it has nothing outstanding"
+        );
+        assert!(finished_at_in(true, [60, 0], [60, 0], ANY, 50), "the borrowed serial is paid");
+        // Once it has committed, its watermark is read again: a compute entry
+        // still in the air holds the borrowed serial back.
+        assert_eq!(settled_in(true, [60, 40], [60, 41]), 40);
+        assert!(!finished_at_in(true, [60, 40], [60, 41], ANY, 50));
+        // And a class that has committed on the main queue while the compute
+        // one has not is still paid at the main watermark alone.
+        assert!(finished_at_in(true, [50, 0], [50, 0], ANY, 50));
     }
 
     /// Every commit is recorded where the watermark that finishes it is read:
