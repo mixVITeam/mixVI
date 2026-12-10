@@ -67,6 +67,14 @@ pub(super) fn edge(signaller: u8, waiter: u8, serial: u64) -> (u8, u64) {
     }
 }
 
+/// The class whose watermark says a serial of `class` has finished: with the
+/// compute queue on the one command queue every serial is the main queue's, and
+/// only its watermark is written (`asyncq::on` off). The class itself when the
+/// compute queue has one of its own.
+pub(super) fn settled_class(class: u8) -> u8 {
+    if on() { class } else { MAIN }
+}
+
 /// Whether `serial`, committed to `class`, has finished, given what each class
 /// has finished. A serial's own class is the only one that can say.
 pub(super) fn finished_at(finished: [u64; CLASSES], class: u8, serial: u64) -> bool {
@@ -213,6 +221,15 @@ mod tests {
         assert_eq!(edge(MAIN, MAIN, 7), NO_EDGE, "the class's own chain orders it");
         assert_eq!(edge(COMPUTE, COMPUTE, 7), NO_EDGE);
         assert_eq!(edge(MAIN, COMPUTE, 0), NO_EDGE, "no serial, no dependency");
+    }
+
+    /// With one command queue every serial is the main queue's, whatever class
+    /// the work came from: only the main watermark is written.
+    #[test]
+    fn the_class_is_the_main_one_while_there_is_one_queue() {
+        assert!(!on());
+        assert_eq!(settled_class(COMPUTE), MAIN);
+        assert_eq!(settled_class(MAIN), MAIN);
     }
 
     /// A serial has finished only when its own class has passed it: the other

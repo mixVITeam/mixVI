@@ -290,10 +290,11 @@ impl CompletionState {
         }
         let mut ready = Vec::new();
         loop {
-            let pay = self
-                .owed
-                .front()
-                .is_some_and(|(serial, owed)| asyncq::finished_at(finished, owed.queue, *serial));
+            let pay = self.owed.front().is_some_and(|(serial, owed)| {
+                // With one command queue, every serial is the main queue's:
+                // the class is remapped before the watermark is read.
+                asyncq::finished_at(finished, asyncq::settled_class(owed.queue), *serial)
+            });
             if !pay {
                 break;
             }
