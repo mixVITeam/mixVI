@@ -819,6 +819,12 @@ static u64 settled_serial(void)
 {
     u64 main_done = event ? event.signaledValue : 0;
     if (!cqueue || !cevent) return main_done;
+    // A class that has committed nothing has nothing outstanding, so it holds
+    // nothing back: a title that never submits on the compute queue leaves
+    // `cevent` at 0 for the whole run, and answering 0 there would free no
+    // scratch slot ever (every submission allocates a fresh buffer and drops
+    // it once the ring is full) and never trim the ring.
+    if (!class_serial[MQ_COMPUTE]) return main_done;
     u64 c_done = cevent.signaledValue;
     return main_done < c_done ? main_done : c_done;
 }
