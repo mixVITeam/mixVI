@@ -32,7 +32,9 @@ struct Owed {
     /// The class of the title queue the work came from ([`asyncq`]): only that
     /// class's watermark can say this serial has finished. Everything that is
     /// not a batch (a `Signal` behind work, the uploads) is main queue work
-    /// unless it says otherwise.
+    /// unless it says otherwise. [`asyncq::ANY`] when the serial was borrowed
+    /// from the frame's last commit rather than given to this work: then every
+    /// class has to have passed it.
     queue: u8,
     writes: Vec<(u64, Written, usize)>,
     signals: Vec<(usize, u64)>,
@@ -304,8 +306,8 @@ impl CompletionState {
         ready
     }
 
-    fn take_immediate(&mut self, finished: [u64; asyncq::CLASSES], ordered: bool) -> bool {
-        if self.paying || !can_pay_immediately(&self.owed, finished, self.last) {
+    fn take_immediate(&mut self, finished: [u64; asyncq::CLASSES], ordered: bool, class: u8) -> bool {
+        if self.paying || !can_pay_immediately(&self.owed, finished, self.last, class) {
             return false;
         }
         self.paying = ordered;
@@ -1944,8 +1946,10 @@ fn workers() {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
                                 let mut owed = *owed;
-                                owed.queue = queue;
-                                let p = if c.take_immediate(m.finished(), ordered) {
+                                // No serial of its own: the frame's last commit,
+                                // which no class owns ([`asyncq::ANY`]).
+                                owed.queue = asyncq::ANY;
+                                let p = if c.take_immediate(m.finished(), ordered, asyncq::ANY) {
                                     Some(owed)
                                 } else {
                                     owe(&mut c.owed, last, owed);
@@ -2030,7 +2034,9 @@ fn workers() {
                                 None => c.last,
                             };
                             owed.serial = s;
-                            owed.queue = queue;
+                            // A serial this buffer did not get is the frame's
+                            // last commit ([`asyncq::ANY`]).
+                            owed.queue = if serial.is_some() { queue } else { asyncq::ANY };
                             owe(&mut c.owed, s, *owed);
                             OWING.notify_one();
                             s
@@ -2166,26 +2172,27 @@ fn workers() {
                         let ordered = order_completion();
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                            if c.take_immediate(m.finished(), ordered) {
+                            // Due once the class that signals it has run the
+                            // work it is behind: its own last serial, or the
+                            // frame's last commit if it has none
+                            // ([`asyncq::ANY`]). With one command queue
+                            // `LAST_SERIAL` records every commit on the main
+                            // queue, the port's own uploads and detiles
+                            // included, so this is the frame's last commit of
+                            // any class, which is what main paid it at.
+                            let committed = LAST_SERIAL.last(queue);
+                            let (last, class) =
+                                if committed == 0 { (c.last, asyncq::ANY) } else { (committed, queue) };
+                            if c.take_immediate(m.finished(), ordered, class) {
                                 true
                             } else {
-                                // Due once the class that signals it has run
-                                // the work it is behind: its own last serial,
-                                // or the frame's last commit if it has none.
-                                // With one command queue `LAST_SERIAL` records
-                                // every commit on the main queue, the port's own
-                                // uploads and detiles included, so this is the
-                                // frame's last commit of any class, which is
-                                // what main paid it at.
-                                let committed = LAST_SERIAL.last(queue);
-                                let last = if committed == 0 { c.last } else { committed };
                                 owe(
                                     &mut c.owed,
                                     last,
                                     Owed {
                                         signals: vec![(fence, value)],
                                         pending_ids: vec![pending_id],
-                                        queue,
+                                        queue: class,
                                         ..Default::default()
                                     },
                                 );
@@ -2251,9 +2258,12 @@ fn workers() {
                             c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                         }
                     }
-                    c.owed
-                        .front()
-                        .map_or((0, asyncq::MAIN), |(serial, owed)| (*serial, owed.queue))
+                    // A borrowed serial ([`asyncq::ANY`]) is released by
+                    // whichever queue committed it, so its event is the main
+                    // queue's and `complete()` tests both watermarks.
+                    c.owed.front().map_or((0, asyncq::MAIN), |(serial, owed)| {
+                        (*serial, if owed.queue == asyncq::ANY { asyncq::MAIN } else { owed.queue })
+                    })
                 };
                 // Each class of the title's queue has its own completion event:
                 // a serial is carried by the queue it was committed to.
@@ -2282,11 +2292,20 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
     emit
 }
 
-/// Empty batches and fence signals may pay immediately only once both the GPU
-/// has reached `last` and no earlier serial's writes/signals are still queued
-/// in `owed` waiting for the completion thread to pay them.
-fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, finished: [u64; asyncq::CLASSES], last: u64) -> bool {
-    owed.is_empty() && asyncq::settled(finished) >= last
+/// Empty batches and fence signals may pay immediately only once the GPU has
+/// reached `last` on the class the entry belongs to - its own queue's watermark,
+/// not the slower queue's: `settled` takes the lower of the two, which is below
+/// `last` the moment the two classes straddle, so every empty batch and every
+/// fence signal would wait for the completion thread's poll instead of paying
+/// inline as main paid them - and no earlier serial's writes/signals are still
+/// queued in `owed` waiting for the completion thread to pay them.
+fn can_pay_immediately(
+    owed: &VecDeque<(u64, Owed)>,
+    finished: [u64; asyncq::CLASSES],
+    last: u64,
+    class: u8,
+) -> bool {
+    owed.is_empty() && asyncq::finished_at(finished, asyncq::settled_class(class), last)
 }
 
 #[cfg(test)]
@@ -2322,16 +2341,30 @@ mod tests {
     #[test]
     fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
         let mut owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, [5, 0], 5));
-        assert!(!can_pay_immediately(&owed, [4, 0], 5));
+        assert!(can_pay_immediately(&owed, [5, 0], 5, asyncq::MAIN));
+        assert!(!can_pay_immediately(&owed, [4, 0], 5, asyncq::MAIN));
 
         // Even once GPU completed >= last, queued unpaid writes/signals must go first.
         owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        assert!(!can_pay_immediately(&owed, [5, 0], 5));
-        assert!(!can_pay_immediately(&owed, [99, 0], 5));
+        assert!(!can_pay_immediately(&owed, [5, 0], 5, asyncq::MAIN));
+        assert!(!can_pay_immediately(&owed, [99, 0], 5, asyncq::MAIN));
 
         owed.pop_front();
-        assert!(can_pay_immediately(&owed, [5, 0], 5));
+        assert!(can_pay_immediately(&owed, [5, 0], 5, asyncq::MAIN));
+    }
+
+    /// An empty batch or a fence `Signal` pays inline when the class it belongs
+    /// to reached the serial: the other class's newer watermark says nothing
+    /// about it, and the lower of the two would never reach it.
+    #[test]
+    fn an_entry_pays_on_its_own_class_watermark() {
+        let owed = VecDeque::new();
+        assert!(can_pay_immediately(&owed, [100, 99], 100, asyncq::MAIN));
+        assert!(
+            can_pay_immediately(&owed, [100, 99], 100, asyncq::COMPUTE),
+            "one command queue: the main queue's watermark is the compute queue's"
+        );
+        assert!(!can_pay_immediately(&owed, [98, 101], 100, asyncq::MAIN));
     }
 
     #[test]
@@ -2341,7 +2374,7 @@ mod tests {
         let first = c.take_ready([5, 0], true);
         assert_eq!(first[0].signals, [(1, 10)]);
         assert!(c.owed.is_empty() && c.paying);
-        assert!(!c.take_immediate([5, 0], true));
+        assert!(!c.take_immediate([5, 0], true, asyncq::MAIN));
 
         owe(&mut c.owed, 6, Owed { signals: vec![(1, 20)], ..Default::default() });
         assert!(c.take_ready([6, 0], true).is_empty());
@@ -2370,6 +2403,20 @@ mod tests {
         assert_eq!(paid.len(), 2);
         assert_eq!(paid[0].signals, [(1, 7)]);
         assert_eq!(paid[1].signals, [(1, 9)]);
+    }
+
+    /// The frame's last commit, borrowed by an entry that has no serial of its
+    /// own, is paid by what every class finished: with one command queue that is
+    /// the main queue's watermark alone, as main paid it.
+    #[test]
+    fn a_borrowed_serial_waits_for_the_frame_not_for_one_class() {
+        let entry = || Owed { queue: asyncq::ANY, signals: vec![(1, 50)], ..Default::default() };
+        let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
+        owe(&mut c.owed, 50, entry());
+        assert_eq!(c.take_ready([60, 0], true).len(), 1);
+        let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
+        owe(&mut c.owed, 50, entry());
+        assert!(c.take_ready([49, 0], true).is_empty(), "the main queue has not reached it");
     }
 
     /// A main queue entry is not held up by the compute queue's watermark: its

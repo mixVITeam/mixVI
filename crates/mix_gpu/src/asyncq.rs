@@ -164,9 +164,21 @@ pub(super) fn settled_class(class: u8) -> u8 {
     if on() { class } else { MAIN }
 }
 
+/// No class: an owed entry whose serial was borrowed from the frame's last
+/// commit instead of having one of its own (an empty batch, a batch whose
+/// stream did not decode, a fence `Signal` behind no work of its class).
+/// Whichever queue committed that serial, everything at or below it has to have
+/// run, so every class's watermark has to pass it ([`settled`]): asking one
+/// class about a serial the other queue's work made waits for ever.
+pub(super) const ANY: u8 = u8::MAX;
+
 /// Whether `serial`, committed to `class`, has finished, given what each class
-/// has finished. A serial's own class is the only one that can say.
+/// has finished. A serial's own class is the only one that can say; a serial
+/// with no class ([`ANY`]) needs every class to have passed it.
 pub(super) fn finished_at(finished: [u64; CLASSES], class: u8, serial: u64) -> bool {
+    if class == ANY {
+        return settled(finished) >= serial;
+    }
     finished
         .get(usize::from(class))
         .is_some_and(|&at| at >= serial)
@@ -370,6 +382,20 @@ mod tests {
         assert_eq!(inflight.take(MAIN), None, "the graphics queue met nothing");
         assert_eq!(inflight.take(COMPUTE), Some(MAIN), "the compute piece waits for the signaller");
         assert_eq!(inflight.take(COMPUTE), None, "taken once");
+    }
+
+    /// A serial no class owns - the frame's last commit, which an entry with
+    /// none of its own borrows - is answered by what every class finished
+    /// ([`settled`]), never by one class's watermark: with the switch off that
+    /// is the main queue's alone, which is where main read it.
+    #[test]
+    fn a_borrowed_serial_is_paid_by_what_every_class_finished() {
+        assert_eq!(ANY, u8::MAX);
+        assert!(!on(), "the tests run without MIX_METAL_ASYNC_QUEUE");
+        assert!(finished_at([60, 0], ANY, 50));
+        assert!(finished_at([50, 0], ANY, 50), "at the serial, not past it");
+        assert!(!finished_at([49, 0], ANY, 50));
+        assert!(!finished_at([49, 60], ANY, 50), "one command queue: the compute watermark is not read");
     }
 
     /// Every commit is recorded where the watermark that finishes it is read:
