@@ -10,9 +10,11 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. The prelaunch pass using the shader archive and the title executable resolved 27,177 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
-The follow-up prebuild resolved 28,028 of 28,164 records after matching the missing shadow rasterizer states. The prison replay with the original composite and the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
+The Metal prebuild resolves 28,158 of 28,164 pipeline records by default and 28,161 with `MIX_PREBUILD_PACK_COMPUTE=1`. All render-state descriptions now resolve, and support for uncompressed native shader metadata recovered four graphics records. The prison replay with the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
 
-The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. The bank segment ran at 10.27 median FPS and still showed severe overexposure. [Recorded bank route](docs/reproduce-mixvi.md#recorded-16-gb-m4-route)
+The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. A matched follow-up at the teller ran at 10.4 median FPS with severe overexposure. The residency trial recorded fewer evictions and longer stalls, so it remains opt-in. [Bank residency comparison](docs/reproduce-mixvi.md#live-view-heap-residency-comparison)
+
+The texture streamer now releases CPU-side staging bytes when it skips a change permanently. Uploads deferred by the frame budget keep the bytes they need for the next drain. [Texture staging verification](docs/reproduce-mixvi.md#check-texture-staging-memory)
 
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
 

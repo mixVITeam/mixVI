@@ -233,6 +233,9 @@ impl Stream {
     /// look-ahead may batch across it (`tools/macos/metal-bridge.sh`,
     /// `K_BARRIER_NO_IND`).
     pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
+    /// Scoped barrier operand understood by the Metal bridge. Bit 4 supplies
+    /// a scope and bit 0 selects buffers.
+    const BARRIER_BUFFERS: u64 = 0x10 | 1;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
@@ -351,6 +354,16 @@ impl Stream {
         self.last_barrier_no_indirect = true;
     }
 
+    // This goes immediately before the direct indirect dispatch. The guest's
+    // explicit barriers still go through `barrier` and keep their own scopes.
+    fn order_indirect_arguments(&mut self, buffers_only: bool) {
+        if buffers_only {
+            self.push(Kind::Barrier, &[Self::BARRIER_BUFFERS]);
+        } else {
+            self.barrier();
+        }
+    }
+
     pub(crate) fn compute_boundary(&mut self) {
         self.push(Kind::Barrier, &[1]);
     }
@@ -387,7 +400,12 @@ impl Stream {
                         crate::encode_state::IndirectPath::Direct { barrier: true }
                     )
                 {
-                    self.barrier();
+                    static NARROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let buffers_only = *NARROW.get_or_init(|| {
+                        crate::switch::on("MIX_METAL_NARROW_DIRECT_BARRIER")
+                            && !crate::barrier_all::no_dirty_skip()
+                    });
+                    self.order_indirect_arguments(buffers_only);
                 }
                 let keep = self.keep(arguments);
                 // The arguments' address: operand 11, after the header.
@@ -1168,6 +1186,19 @@ mod tests {
             kinds(&s),
             vec![Kind::Raster as u64, Kind::Viewports as u64, Kind::Indirect as u64]
         );
+    }
+
+    #[test]
+    fn a_narrow_indirect_argument_barrier_leaves_the_explicit_barrier_wide() {
+        let mut s = Stream::default();
+        s.dispatch(9, [64, 1, 1], (3, 4), &DISPATCH_ARGS, [1, 1, 1]);
+        s.order_indirect_arguments(true);
+        indirect_dispatch(&mut s, 1, None);
+        s.barrier();
+        let barriers = s.barrier_words();
+        assert_eq!(barriers.len(), 2);
+        assert_eq!(barriers[0].1, Stream::BARRIER_BUFFERS);
+        assert_eq!(barriers[1].1, 0);
     }
 
     #[test]

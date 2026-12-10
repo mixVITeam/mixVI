@@ -13,7 +13,7 @@
 //! The set may hold less than the title has committed. A backing allocation
 //! taken out of it stays alive, keeps its address and stays readable on the
 //! CPU; only the GPU's reach goes until it is put back. The GPU reaches title
-//! memory in exactly two ways, and both are known here:
+//! memory through three paths:
 //!
 //! - a command buffer names a wrap's address: recorded or resolved through
 //!   [`crate::metal::memory::translate`], which pins the wrap
@@ -21,12 +21,14 @@
 //!   GPU;
 //! - a shader computes an address: it finds the memory through the page table
 //!   (`crate::metal::pages`), which names a page only while a title buffer
-//!   covering it is used (`name_buffer`, `name_holding`).
+//!   covering it is used (`name_buffer`, `name_holding`);
+//! - a shader reads a GPU address already stored in a live view-heap slot.
+//!   This path does not call `translate` or `reachable`, so a sweep needs to
+//!   leave its backing resident when `MIX_METAL_KEEP_NAMED_RESIDENT=1`.
 //!
-//! So an allocation nothing pinned and none of whose pages a table names is
-//! out of reach: it may leave the set ([`choose`]). Anything that translates
-//! an address in it, or names a page of it, puts it back first ([`touch`],
-//! `crate::metal::memory::reachable`).
+//! A sweep can consider a backing once none of these paths names it. Anything
+//! that translates an address in it or names a page of it puts it back first
+//! ([`touch`], `crate::metal::memory::reachable`).
 //!
 //! A wrap nothing has reached for `idle` frames is out of reach even where a
 //! table names one of its pages: the sweep has its pages unnamed and takes it
@@ -335,16 +337,21 @@ pub(crate) fn spans_over(bytes: u64, budget: u64) -> u64 {
 
 /// The span backings to take out of the residency set now, coldest first, to
 /// give back `over` bytes: spans only (a wrap, a section or a texture copy is
-/// not this budget's to spend), each unused `idle` frames, none pinned. Taking
-/// one out of the set costs nothing a later frame notices: the draw that names
-/// it again puts it back (`super::texture::note_used`'s rule for the copies),
-/// and it is the step that makes it retirable
-/// (`super::memory::trim_idle_spans`).
+/// not this budget's to spend), each unused `idle` frames, none pinned. Exclude
+/// spans reached through live view-heap slots when `in_slot` protects them.
+/// A draw can use the address already in the slot without resolving the span
+/// again. Return the number of candidates skipped because a slot names them.
 ///
 /// Pure, so the rule has tests without a device.
-pub(crate) fn spans_to_take(now: u64, idle: u64, over: u64, candidates: &[Candidate]) -> Vec<Handle> {
+pub(crate) fn spans_to_take(
+    now: u64,
+    idle: u64,
+    over: u64,
+    candidates: &[Candidate],
+    in_slot: impl Fn(Handle) -> bool,
+) -> (Vec<Handle>, u64) {
     if over == 0 || idle == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let mut spans: Vec<&Candidate> = candidates
         .iter()
@@ -353,14 +360,19 @@ pub(crate) fn spans_to_take(now: u64, idle: u64, over: u64, candidates: &[Candid
     spans.sort_unstable_by_key(|c| (c.last_used, c.handle));
     let mut out = Vec::new();
     let mut given = 0u64;
+    let mut kept = 0u64;
     for c in spans {
         if given >= over || out.len() >= TAKES_PER_SWEEP {
             break;
         }
+        if in_slot(c.handle) {
+            kept += 1;
+            continue;
+        }
         out.push(c.handle);
         given = given.saturating_add(c.bytes);
     }
-    out
+    (out, kept)
 }
 
 /// Whether this is a small Mac (under 32 GB of memory): what the switches
@@ -1282,17 +1294,22 @@ mod tests {
             sp(3, 64 << 20, 99, 0x11000),     // used this frame
             c(4, 64 << 20, 1),                // a wrap: not this budget's to spend
         ];
+        let unprotected = |_| false;
         // Idle 30 frames at frame 100: 3 is one frame old and 4 is not a span.
-        assert_eq!(spans_to_take(100, MIN_AGE, 64 << 20, &spans), vec![1]);
+        assert_eq!(spans_to_take(100, MIN_AGE, 64 << 20, &spans, unprotected), (vec![1], 0));
         // Asking for two of them takes 1 and then 2, in the order they went cold.
-        assert_eq!(spans_to_take(100, MIN_AGE, 128 << 20, &spans), vec![1, 2]);
+        assert_eq!(spans_to_take(100, MIN_AGE, 128 << 20, &spans, unprotected), (vec![1, 2], 0));
+        // The cold split span is still in use through a live slot and the
+        // selector uses the remaining idle span to recover space.
+        let in_slot = HashSet::from([1, 3, 4]);
+        assert_eq!(spans_to_take(100, MIN_AGE, 128 << 20, &spans, |h| in_slot.contains(&h)), (vec![2], 1));
         // Under the budget nothing goes, and a span with no idle rule at all
         // (a setting of 0) is never taken out on idleness.
-        assert!(spans_to_take(100, MIN_AGE, 0, &spans).is_empty());
-        assert!(spans_to_take(100, 0, 1 << 30, &spans).is_empty());
+        assert_eq!(spans_to_take(100, MIN_AGE, 0, &spans, unprotected), (Vec::new(), 0));
+        assert_eq!(spans_to_take(100, 0, 1 << 30, &spans, unprotected), (Vec::new(), 0));
         // A backing whose range is empty is not a span of the title's memory.
         let odd = [Candidate { handle: 5, bytes: 64 << 20, last_used: 1, span: (0x1000, 0x1000) }];
-        assert!(spans_to_take(100, MIN_AGE, 1 << 30, &odd).is_empty());
+        assert_eq!(spans_to_take(100, MIN_AGE, 1 << 30, &odd, unprotected), (Vec::new(), 0));
     }
 
     #[test]
@@ -1313,7 +1330,7 @@ mod tests {
             let over = spans_over(bytes, budget);
             let candidates: Vec<Candidate> =
                 set.iter().map(|&(h, b, last)| sp(h, b, last, 0x1000 + h * each)).collect();
-            let take = spans_to_take(5_010, MIN_AGE, over, &candidates);
+            let (take, _) = spans_to_take(5_010, MIN_AGE, over, &candidates, |_| false);
             if over == 0 {
                 assert!(take.is_empty());
                 break;

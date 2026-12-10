@@ -10,7 +10,9 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 The launcher validates the shader cache and Metal archive before opening the title. It now searches the title executable for embedded shaders alongside the shader archive and resolves 27,177 pipeline records. The Windows tests under Wine also passed for disk-backed shader caching and the native Metal retry of a late texture. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
-The follow-up prebuild recovered five shadow rasterizer states and resolved 851 more records on the base M4. The original composite and standard prepared cache also restored the character's hair and shoulder in the visible prison replay. [Pipeline coverage](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
+The follow-up prebuild recovered five shadow rasterizer states and five depth-stencil states, resolving 969 more records on the base M4. The original composite and standard prepared cache also restored the character's hair and shoulder in the visible prison replay. [Pipeline coverage](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
+
+The texture streamer now frees staging bytes for uploads it skips permanently and keeps the data for any work deferred to the next frame. The five-second report separates CPU staging for loaded and streamed handles. The nine native Metal streaming tests passed under Wine. [Texture staging verification](docs/reproduce-mixvi.md#check-texture-staging-memory)
 
 ## The exception load (7 December 2026)
 

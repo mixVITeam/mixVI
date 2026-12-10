@@ -7431,46 +7431,6 @@ static NTSTATUS submit(void *p)
         }
         os_unfair_lock_unlock(&residency_lock);
         u64 ts4 = st_on ? now_ns() : 0;
-        if (st_on) {
-            gstats.cbs++;
-            gstats.words += a->words;
-            gstats.tlab_bytes += tlab_used;
-            gstats.compute_enc += st_cenc;
-            gstats.render_enc += st_renc;
-            gstats.blit_enc += st_benc;
-            gstats.dispatches += st_disp;
-            gstats.draws += st_draw;
-            gstats.mesh_draws += st_mesh;
-            gstats.ind_c_batches += st_icb;
-            gstats.ind_c_calls += st_icc;
-            gstats.ind_c_direct += st_icu1;
-            gstats.ind_r_batches += st_irb;
-            gstats.ind_r_calls += st_irc;
-            gstats.barriers_c += st_bc;
-            gstats.barriers_r += st_br;
-            gstats.ambient += st_amb;
-            gstats.sync_depth += st_sdepth;
-            gstats.clear_uav += st_cuav;
-            gstats.inline_copy += st_icopy;
-            gstats.inline_fill += st_ifill;
-            gstats.res_commits += st_rcom;
-            gstats.fence_kept += st_fence_kept;
-            gstats.fence_skipped += st_fence_skipped;
-            gstats.fence_first += st_fence_first;
-            // The same, by the class of the title's queue the buffer is for:
-            // what a second command queue would run and what would stay.
-            int mq = mq_class(a->queue);
-            gstats.q_cbs[mq]++;
-            gstats.q_words[mq] += a->words;
-            gstats.q_disp[mq] += st_disp;
-            gstats.q_draw[mq] += st_draw;
-            gstats.q_mesh[mq] += st_mesh;
-            gstats.q_barc[mq] += st_bc;
-            gstats.q_barr[mq] += st_br;
-            gstats.q_cenc[mq] += st_cenc;
-            gstats.q_renc[mq] += st_renc;
-            gstats.q_benc[mq] += st_benc;
-        }
         [commands encodeSignalEvent:class_chain(cls) value:serial];
         [commands encodeSignalEvent:class_done(cls) value:serial];
         // When this command buffer is handed to the GPU, in the same clock
@@ -7556,6 +7516,25 @@ static NTSTATUS submit(void *p)
             gstats.sync_depth += st_sdepth;
             gstats.clear_uav += st_cuav;
             gstats.res_commits += st_rcom;
+            gstats.ind_c_direct += st_icu1;
+            gstats.inline_copy += st_icopy;
+            gstats.inline_fill += st_ifill;
+            gstats.fence_kept += st_fence_kept;
+            gstats.fence_skipped += st_fence_skipped;
+            gstats.fence_first += st_fence_first;
+            // The same, by the class of the title's queue the buffer is for:
+            // what a second command queue would run and what would stay.
+            int mq = mq_class(a->queue);
+            gstats.q_cbs[mq]++;
+            gstats.q_words[mq] += a->words;
+            gstats.q_disp[mq] += st_disp;
+            gstats.q_draw[mq] += st_draw;
+            gstats.q_mesh[mq] += st_mesh;
+            gstats.q_barc[mq] += st_bc;
+            gstats.q_barr[mq] += st_br;
+            gstats.q_cenc[mq] += st_cenc;
+            gstats.q_renc[mq] += st_renc;
+            gstats.q_benc[mq] += st_benc;
             gstats.t_lock_ns += ts1 - ts0;
             gstats.t_scratch_ns += ts2 - ts1;
             gstats.t_enc_ns += ts3 - ts2;

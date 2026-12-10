@@ -1,7 +1,7 @@
 //! Native GFX10 programs that the console compiler stores in a `DXIL` part.
 //!
 //! An `XDAT` index after the program header lists blobs stored around the
-//! bitcode; one or more of them hold native programs, zlib-packed (a vertex
+//! bitcode; one or more of them hold native programs, stored raw or zlib-packed (a vertex
 //! shader can carry two: compiled for use with and without a geometry
 //! shader). Layout as observed in shipped titles (index offsets are relative
 //! to the part data):
@@ -9,6 +9,7 @@
 //! ```text
 //! +0x18 "XDAT"  u32 entry count, u32 (0x24 seen), then per entry:
 //!               u32 kind, u32 offset, u32 size
+//! kind 0x0c     uncompressed FSSM
 //! kind 0x0d     "XBCH" u32 version (3), u64 packed size, u64 unpacked size,
 //!               zlib stream
 //! unpacked      "FSSM" u32 version (0x101), u64 payload size, payload
@@ -73,6 +74,7 @@ use crate::dxbc::{u16_at, u32_at, u64_at};
 
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
+const KIND_NATIVE_RAW: u32 = 0x0c;
 const KIND_NATIVE: u32 = 0x0d;
 const XBCH_VERSION: u32 = 3;
 const XBCH_HEADER: usize = 0x18;
@@ -440,13 +442,15 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     let mut out = Vec::new();
     for i in 0..count {
         let at = XDAT_OFFSET + 12 + 12 * i;
-        if u32_at(part, at)? != KIND_NATIVE {
+        let kind = u32_at(part, at)?;
+        if !matches!(kind, KIND_NATIVE_RAW | KIND_NATIVE) {
             continue;
         }
         let offset = u32_at(part, at + 4)?.into();
         let size = u32_at(part, at + 8)?.into();
         let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
-        out.extend(programs(&unpack(blob)?)?);
+        let stages = if kind == KIND_NATIVE_RAW { programs(blob)? } else { programs(&unpack(blob)?)? };
+        out.extend(stages);
     }
     Ok(out)
 }
@@ -931,6 +935,18 @@ pub(crate) mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn reads_uncompressed_native_metadata_in_xdat() {
+        let raw = fssm(&[(HwStage::Vs, &VS_CODE)]);
+        let packed = xbch(&fssm(&[(HwStage::Ps, &PS_CODE)]));
+        let data = part(&[(KIND_NATIVE_RAW, &raw), (KIND_NATIVE, &packed)]);
+        let found = native_programs(&data).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].stage, found[0].code.as_slice()), (HwStage::Vs, VS_CODE.as_slice()));
+        assert_eq!((found[1].stage, found[1].code.as_slice()), (HwStage::Ps, PS_CODE.as_slice()));
+        assert!(native_programs(&part(&[(KIND_NATIVE_RAW, b"not FSSM")])).is_err());
     }
 
     #[test]

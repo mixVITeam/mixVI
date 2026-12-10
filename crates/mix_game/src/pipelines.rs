@@ -126,6 +126,11 @@ impl Named {
             }
             if want.depth.contains(&g.depth_stencil_hash) {
                 depth_from_registers(&regs, |b| self.try_depth(want, &b));
+                if want.depth.contains(&g.depth_stencil_hash) {
+                    depth_from_registers(&regs, |base| {
+                        ignored_stencil_variants(base, |state| self.try_depth(want, &state));
+                    });
+                }
             }
             if want.blend.contains(&g.blend_hash) {
                 blend_from_registers(&regs, &formats, |b| self.try_blend(want, &b));
@@ -284,6 +289,12 @@ fn stencil_op(v: u32) -> u8 {
 }
 
 fn depth_from_registers(regs: &[u32; 14], mut f: impl FnMut([u8; DEPTH])) {
+    let mut emit = |state| {
+        f(state);
+        // A compact depth state can have a flag set even when the
+        // decoded register candidate has the same depth and stencil ops.
+        name_variants(state, &[14, 15], &mut f);
+    };
     let [control, stencil, mask, ..] = *regs;
     let stencil_on = (control & 1) as u8;
     let depth_on = control >> 1 & 1 != 0;
@@ -328,12 +339,42 @@ fn depth_from_registers(regs: &[u32; 14], mut f: impl FnMut([u8; DEPTH])) {
                     b[6..10].copy_from_slice(&front);
                     b[10..14].copy_from_slice(&back);
                     b[22..].copy_from_slice(&[1, 1]);
-                    f(b);
+                    emit(b);
                     if stencil_on == 0 {
                         b[4] = (mask >> 8) as u8;
                         b[5] = (mask >> 16) as u8;
-                        f(b);
+                        emit(b);
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The hardware can clear a write mask and ignore both faces when stencil is
+/// disabled. The stored compact description still hashes those fields.
+fn ignored_stencil_variants(mut state: [u8; DEPTH], mut f: impl FnMut([u8; DEPTH])) {
+    if state[3] != 0 && state[4] != 0 {
+        // The compact state can carry a second copy of the read mask.
+        // D3D12 receives only the mask in byte 4.
+        let mut repeated_read_mask = state;
+        repeated_read_mask[18] = state[4];
+        f(repeated_read_mask);
+    }
+    let reg_mask = state[5];
+    if reg_mask == 0 {
+        state[5] = u8::MAX;
+        f(state);
+    }
+    if state[3] == 0 {
+        for mask in [reg_mask, state[4], state[5]] {
+            state[5] = mask;
+            for pass in [1, 3] {
+                for compare in 1..=8 {
+                    let face = [1, 1, pass, compare];
+                    state[6..10].copy_from_slice(&face);
+                    state[10..14].copy_from_slice(&face);
+                    f(state);
                 }
             }
         }
@@ -368,6 +409,9 @@ fn blend_target(control: u32, mask: u8) -> Vec<[u8; 8]> {
         return [
             [2, 1, 1, 2, 1, 1],
             [5, 6, 1, 2, 6, 1],
+            // Source-alpha color and additive alpha can survive in the
+            // stored description even when blending is disabled.
+            [5, 6, 1, 2, 2, 1],
             [5, 6, 1, 5, 6, 1],
             [2, 2, 1, 2, 2, 1],
             [2, 6, 1, 2, 6, 1],
@@ -789,6 +833,23 @@ mod tests {
         assert!(want.is_empty());
     }
 
+    #[test]
+    fn a_repeated_stencil_read_mask_only_changes_the_compact_hash() {
+        let mut base = [0; DEPTH];
+        base[..6].copy_from_slice(&[1, 0, 2, 1, 0x3F, 0]);
+        base[6..14].copy_from_slice(&[1, 1, 1, 8, 1, 1, 1, 8]);
+        let mut expected = base;
+        expected[18] = base[4];
+        let key = city64(&expected);
+        let mut wanted = HashSet::from([key]);
+        let mut named = HashMap::new();
+        ignored_stencil_variants(base, |candidate| {
+            try_one(&mut named, &mut wanted, &candidate);
+        });
+        assert_eq!(named, HashMap::from([(key, expected)]));
+        assert_eq!(depth_stencil_desc(&expected), depth_stencil_desc(&base));
+    }
+
     /// A record's metadata: targets 28 and 10, depth format 40, topology
     /// 3, two samples, and a layout of POSITION and COLOR.
     fn metadata() -> Vec<u8> {
@@ -922,6 +983,28 @@ mod tests {
         }
         let mut found = false;
         blend_from_registers(&regs, &[28, 0, 0, 0, 0, 0, 0, 0], |b| found |= b == want);
+        assert!(found);
+    }
+
+    #[test]
+    fn registers_name_disabled_blending_with_additive_alpha() {
+        let mut want = [0u8; BLEND];
+        want[1] = 1;
+        for target in want[4..].as_chunks_mut::<8>().0 {
+            *target = DEFAULT_TARGET;
+        }
+        // The two active targets write nothing. The first retains the
+        // source-alpha and additive-alpha factors in the compact state.
+        want[4..12].copy_from_slice(&[0, 5, 6, 1, 2, 2, 1, 0]);
+        want[19] = 0;
+        let expected = city64(&want);
+        let mut found = false;
+        blend_from_registers(&[0; 14], &[28, 28, 0, 0, 0, 0, 0, 0], |candidate| {
+            if city64(&candidate) == expected {
+                assert_eq!(candidate, want);
+                found = true;
+            }
+        });
         assert!(found);
     }
 }

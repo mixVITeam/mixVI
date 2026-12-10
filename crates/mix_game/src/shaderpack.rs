@@ -119,6 +119,55 @@ pub struct Compute<'a> {
     pub stage: Stage<'a>,
 }
 
+impl Compute<'_> {
+    /// Rebuild an ACCC FSPX container from the compute record's own registers,
+    /// program and metadata. Ordinary program records lack this FSPX layout.
+    pub fn fspx_container(&self) -> Option<Vec<u8>> {
+        let metadata = self.stage.metadata?;
+        let code = self.stage.program;
+        let dwords = u32_at(metadata, 8)?;
+        if self.packet.len() != 0x1c
+            || self.metadata.len() != 0x14
+            || metadata.len() < 0x18
+            || u32_at(metadata, 0)? != 0x403
+            || usize::try_from(u32_at(metadata, 4)?).ok()? != metadata.len() - 0x14
+            || usize::try_from(dwords.checked_mul(4)?).ok()? != code.len()
+            || program_id(code).is_none()
+        {
+            return None;
+        }
+        let entries = [(0u32, self.packet), (1, self.metadata), (6, code), (7, metadata)];
+        let payload_start = 16 + 16 * entries.len();
+        let mut table = Vec::with_capacity(payload_start);
+        table.extend_from_slice(b"FSPX");
+        table.extend_from_slice(&1u32.to_le_bytes());
+        table.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        table.extend_from_slice(&0u32.to_le_bytes());
+        let mut payload = Vec::new();
+        for (kind, entry) in entries {
+            let offset = u32::try_from(payload_start.checked_add(payload.len())?).ok()?;
+            let size = u32::try_from(entry.len()).ok()?;
+            for word in [kind, offset, size, 0] {
+                table.extend_from_slice(&word.to_le_bytes());
+            }
+            payload.extend_from_slice(entry);
+            payload.resize(payload.len().next_multiple_of(4), 0);
+        }
+        let fspx_len = u32::try_from(payload_start.checked_add(payload.len())?).ok()?;
+        table[12..16].copy_from_slice(&fspx_len.to_le_bytes());
+        let mut container = b"DXBC".to_vec();
+        container.extend_from_slice(&[0; 16]);
+        for word in [1, 44u32.checked_add(fspx_len)?, 1, 36] {
+            container.extend_from_slice(&word.to_le_bytes());
+        }
+        container.extend_from_slice(b"ACCC");
+        container.extend_from_slice(&fspx_len.to_le_bytes());
+        container.extend_from_slice(&table);
+        container.extend_from_slice(&payload);
+        Some(container)
+    }
+}
+
 /// One input-layout element of a graphics entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputElement<'a> {
@@ -359,6 +408,46 @@ mod tests {
         for w in words {
             out.extend_from_slice(&w.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn compute_container_keeps_the_packed_program_and_bindings() {
+        let registers = [0; 0x1c];
+        let pipeline_meta = [0; 0x14];
+        let mut code = Vec::new();
+        le(&mut code, &[0xD580_0000, 0, 1, 0xD580_0000, 0, 2, 0xBF81_0000]);
+        let mut program_meta = Vec::new();
+        le(&mut program_meta, &[0x403, 4, 7, 0, 0, 0x40]);
+        let mut record = Compute {
+            shader_hash: 0,
+            packet: &registers,
+            metadata: &pipeline_meta,
+            stage: Stage { program: &code, metadata: Some(&program_meta) },
+        };
+
+        let container = record.fspx_container().expect("valid FSPX record");
+        assert_eq!(&container[..4], b"DXBC");
+        assert_eq!(u32_at(&container, 24), Some(container.len() as u32));
+        assert_eq!(&container[36..40], b"ACCC");
+        let payload = &container[44..];
+        assert_eq!(&payload[..4], b"FSPX");
+        assert_eq!(u32_at(payload, 12), Some(payload.len() as u32));
+        for (i, (kind, bytes)) in [
+            (0, registers.as_slice()), (1, pipeline_meta.as_slice()),
+            (6, code.as_slice()), (7, program_meta.as_slice()),
+        ].into_iter().enumerate() {
+            let at = 16 + 16 * i;
+            assert_eq!(u32_at(payload, at), Some(kind));
+            let start = u32_at(payload, at + 4).unwrap() as usize;
+            let length = u32_at(payload, at + 8).unwrap() as usize;
+            assert_eq!(start % 4, 0);
+            assert_eq!(&payload[start..start + length], bytes);
+        }
+
+        record.stage.program = &code[..24];
+        assert!(record.fspx_container().is_none());
+        record.stage.metadata = None;
+        assert!(record.fspx_container().is_none());
     }
 
     fn metadata() -> Vec<u8> {

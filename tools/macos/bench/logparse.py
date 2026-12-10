@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reads one mixVI run log and reports the run's frame numbers.
 
-    python3 tools/macos/bench/logparse.py <log> [--window A:B] [--json]
+    python3 tools/macos/bench/logparse.py <log> [--window A:B | --game-window A:B] [--json]
 
 The numbers come from the log lines mixVI already prints (`MIX_METAL_STATS=1`
 gives both), and the times are counted from the log's `gameinput: GameInputCreate`
@@ -19,6 +19,9 @@ So `median_fps` is the median of the windows' median interval, `low5_fps` the me
 of their 95th percentiles, and `low1_fps` the worst interval of the whole window -
 not per-frame percentiles, which mixVI does not print yet. A field the log never
 printed is `None` and reports as `-`.
+
+A game-clock window requires a capture at each endpoint. It uses only reports
+whose present intervals lie wholly between those capture frames.
 """
 
 import argparse
@@ -31,6 +34,7 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z)\s")
 PAIR = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s\"]+)")
 ANCHOR = "gameinput: GameInputCreate"
+GAME_SHOT = re.compile(r"\bgame-(\d+)-frame-(\d+)\.png(?=\s|$)")
 
 
 def stamp(line):
@@ -68,13 +72,23 @@ def window_of(spec):
     return float(start or 0), float(end or "inf")
 
 
-def parse(path, window=None):
+def game_window_of(spec):
+    if not re.fullmatch(r"[0-9]+:[0-9]+", spec):
+        raise argparse.ArgumentTypeError("expected two captured game seconds, A:B")
+    start, end = map(int, spec.split(":"))
+    if end <= start:
+        raise argparse.ArgumentTypeError("the ending game second must follow the start")
+    return start, end
+
+
+def parse(path, window=None, *, game_window=None):
     start_s, end_s = window_of(window)
     anchor = None
     first = None
     summaries = []
     intervals = []
     shots = []
+    game_frames = {}
     errors = 0
     cached = 0
     translated = 0
@@ -101,6 +115,8 @@ def parse(path, window=None):
                         "frame": frame,
                         "fps": number(fields.get("fps")),
                         "frame_ms": number(fields.get("frame_ms")),
+                        "gpu_busy_ms": number(fields.get("gpu_busy_ms")),
+                        "encode_ms": number(fields.get("encode_ms")),
                         "device_mib": number(fields.get("device_mib")),
                         "gpu_errors": number(fields.get("gpu_errors")),
                         "drawable": fields.get("drawable"),
@@ -111,6 +127,7 @@ def parse(path, window=None):
                 intervals.append(
                     {
                         "at": at,
+                        "frame": number(fields.get("frame")),
                         "samples": number(fields.get("samples")),
                         "p50_ms": number(fields.get("p50_ms")),
                         "p95_ms": number(fields.get("p95_ms")),
@@ -118,6 +135,9 @@ def parse(path, window=None):
                     }
                 )
             elif "shot saved" in line:
+                if game_window and (match := GAME_SHOT.search(line)):
+                    second, frame = map(int, match.groups())
+                    game_frames.setdefault(second, frame)
                 for word in line.split():
                     if word.startswith("/") and word.endswith(".png"):
                         shots.append(word)
@@ -147,6 +167,8 @@ def parse(path, window=None):
         "frame_median_ms": None,
         "frame_p95_ms": None,
         "frame_max_ms": None,
+        "gpu_busy_median_ms": None,
+        "encode_median_ms": None,
         "longest_gap_ms": None,
         "peak_device_mib": None,
         "gpu_errors": None,
@@ -159,6 +181,16 @@ def parse(path, window=None):
         "prewarm": prewarm,
         "errors": errors,
     }
+    if game_window:
+        absent = [second for second in game_window if second not in game_frames]
+        if absent:
+            raise ValueError("missing game-clock capture at " + ", ".join(map(str, absent)) + " s")
+        first_frame, last_frame = (game_frames[second] for second in game_window)
+        if last_frame <= first_frame:
+            raise ValueError("game-clock capture frames are out of order")
+        result["window"] = list(game_window)
+        result["window_clock"] = "game"
+        result["window_frames"] = [first_frame, last_frame]
     if base is None or not summaries:
         return result
 
@@ -168,8 +200,18 @@ def parse(path, window=None):
         offset = entry["at"] - base
         return start_s <= offset <= end_s
 
-    kept = [s for s in summaries if inside(s)]
-    spans = [i for i in intervals if inside(i)]
+    if game_window:
+        spans = [
+            i for i in intervals
+            if i["frame"] is not None and i["samples"] is not None
+            and first_frame <= i["frame"] - i["samples"]
+            and i["frame"] <= last_frame
+        ]
+        frames = {i["frame"] for i in spans}
+        kept = [s for s in summaries if s["frame"] in frames and s["at"] is not None]
+    else:
+        kept = [s for s in summaries if inside(s)]
+        spans = [i for i in intervals if inside(i)]
     result["windows"] = len(kept)
     if kept:
         last = kept[-1]
@@ -181,6 +223,10 @@ def parse(path, window=None):
                 result["mean_fps"] = round(frames / elapsed, 2)
         result["reached_s"] = round(last["at"] - base, 1)
         result["drawable"] = last["drawable"]
+        for key, metric in (("gpu_busy_ms", "gpu_busy_median_ms"), ("encode_ms", "encode_median_ms")):
+            samples = [s[key] for s in kept if s[key] is not None]
+            if samples:
+                result[metric] = round(median(samples), 1)
         device = [s["device_mib"] for s in summaries if s["device_mib"] is not None]
         if device:
             result["peak_device_mib"] = int(max(device))
@@ -212,10 +258,15 @@ def parse(path, window=None):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("log")
-    parser.add_argument("--window", help="measurement window in seconds after the anchor, A:B")
+    window = parser.add_mutually_exclusive_group()
+    window.add_argument("--window", help="measurement window in seconds after the input anchor, A:B")
+    window.add_argument("--game-window", type=game_window_of, help="measurement window between two game captures, A:B")
     parser.add_argument("--json", action="store_true", help="print the whole result as JSON")
     args = parser.parse_args(argv)
-    result = parse(args.log, args.window)
+    try:
+        result = parse(args.log, args.window, game_window=args.game_window)
+    except ValueError as error:
+        parser.error(str(error))
     if args.json:
         print(json.dumps(result, indent=2))
         return 0

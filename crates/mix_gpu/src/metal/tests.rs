@@ -1117,6 +1117,29 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     assert_eq!(run(Some(3)), 3 + 4, "the first three records, the second run empty");
     assert_eq!(run(None), 3 + 4 + 5, "all four");
     assert_eq!(run(Some(0)), 0, "a count of 0 runs none");
+
+    // The direct dispatch reads a record written by another dispatch in the
+    // same encoder. This also exercises the buffers-only argument barrier
+    // when MIX_METAL_NARROW_DIRECT_BARRIER=1.
+    let words = memory.words();
+    words[0x300 / 4..0x300 / 4 + 3].copy_from_slice(&[0, 1, 1]);
+    words[0x400 / 4] = 0;
+    let record = (w.gpu + 0x300).to_le_bytes();
+    let counter = (w.gpu + 0x400).to_le_bytes();
+    let mut s = Stream::default();
+    s.dispatch(pipeline.handle, pipeline.threads, (0, 0), &record, [4, 1, 1]);
+    let what = stream::Indirect::Dispatch {
+        pipeline: pipeline.handle,
+        threads: pipeline.threads,
+        heaps: (0, 0),
+        arguments: &counter,
+    };
+    s.indirect(what, (w.handle, 0x300), 12, 1, None, 1 << 20);
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0);
+    assert_eq!(memory.words()[0x400 / 4], 4, "the direct dispatch reads the GPU-written count");
+
     m.release(w.handle);
     m.release(pipeline.handle);
 }

@@ -47,6 +47,27 @@ expect windows 4 "$(field windows)"
 expect shaders_translated 1 "$(field shaders_translated)"
 expect shot /tmp/fake-run/shots/shot-0010-frame-000200.png "$(field shot)"
 
+# The first two reports overlap or precede the start marker. The end marker
+# excludes the report after it, even when the log has timestamps for all of them.
+{
+    sed 's/intervals frame=200 samples=100 over_100_ms=0 p50_ms=50.0 p95_ms=60.0 max_ms=100.0/intervals frame=200 samples=100 over_100_ms=1 p50_ms=60.0 p95_ms=70.0 max_ms=450.0/' "$log"
+    printf '%s\n' \
+        'mix_metal: shot saved /tmp/fake staging/game-0100-frame-000150.png (1920x1080, 2000 bytes)' \
+        'mix_metal: shot saved /tmp/fake staging/game-0115-frame-000350.png (1920x1080, 2000 bytes)'
+} > "$work/game-window.txt"
+parsed="$(python3 "$bench/logparse.py" "$work/game-window.txt" --game-window 100:115)"
+expect game_window_clock game "$(field window_clock)"
+expect game_window_frames '[150, 350]' "$(field window_frames)"
+expect game_window_reports 1 "$(field windows)"
+expect game_window_p95 60.0 "$(field frame_p95_ms)"
+expect game_window_longest_gap 100.0 "$(field longest_gap_ms)"
+expect game_window_cpu_encode 5.0 "$(field encode_median_ms)"
+if python3 "$bench/logparse.py" "$work/game-window.txt" --game-window 100:116 >"$work/missing.log" 2>&1; then
+    echo "FAIL game window accepted a missing capture"
+    fail=1
+fi
+grep -q 'missing game-clock capture at 116' "$work/missing.log" || fail=1
+
 # Diagnostic lines share the summary prefix. A stall can also delay the next sample.
 cat > "$work/stalled.txt" <<'LOG'
 2026-12-05T12:00:00.000000Z INFO mix_hle::modules::gameinput: GameInputCreate

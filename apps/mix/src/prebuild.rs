@@ -40,6 +40,7 @@ enum Job {
 pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let started = Instant::now();
     let native_metal = std::env::var("MIX_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
+    let use_pack_compute = native_metal && std::env::var("MIX_PREBUILD_PACK_COMPUTE").as_deref() == Ok("1");
     let threads = if native_metal {
         std::env::var("MIX_METAL_PREBUILD_WORKERS")
             .ok()
@@ -129,8 +130,13 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         let g = match job {
             Job::Graphics(i) => &graphics[i],
             Job::Compute(i) => {
-                let (cs, _) = container(compute[i].stage.program).ok_or("shader not found")?;
-                return Ok(Prebuild::compute(&cs));
+                if let Some((cs, _)) = container(compute[i].stage.program) {
+                    return Ok(Prebuild::compute(&cs));
+                }
+                if !use_pack_compute {
+                    return Err("shader not found".into());
+                }
+                return pack_compute(&compute[i]);
             }
         };
         let [ps, vs, gs, ..] = g.stages;
@@ -340,6 +346,22 @@ fn each(jobs: &[Job], threads: usize, f: impl Fn(Job) + Sync) {
             });
         }
     });
+}
+
+/// Reconstructs a compute shader only when the pack contains the program and
+/// the complete FSPX bindings for it. A wave halt requires debugger support.
+fn pack_compute(record: &shaderpack::Compute<'_>) -> Result<Prebuild, String> {
+    let code = record.stage.program;
+    let id = shaderpack::program_id(code).ok_or("shader not found")?;
+    let cs = record.fspx_container().ok_or("shader not found")?;
+    if program_ids(&cs).as_slice() != [(id, HwStage::Cs)] {
+        return Err("pack compute metadata does not describe the program".into());
+    }
+    let instructions = mix_shader::gfx10::decode(code).map_err(|_| "pack compute program does not decode")?;
+    if instructions.iter().any(|inst| inst.name() == Some("s_sethalt")) {
+        return Err("pack compute program uses a wave halt".into());
+    }
+    Ok(Prebuild::compute(&cs))
 }
 
 /// The hash instructions each native program of a container starts with.

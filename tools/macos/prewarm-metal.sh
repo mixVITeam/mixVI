@@ -65,6 +65,35 @@ has_shader_entries() {
     return 1
 }
 
+seed_early_pipelines() {
+    [ "${MIX_PREWARM_SEED_EARLY:-0}" = 1 ] && [ ! -e "$1" ] && [ -s "$early_history" ] || return 0
+    previous=$(sed -n '1p' "$early_history")
+    [ -s "$previous" ] || return 0
+    parent=$(dirname "$1")
+    mkdir -p "$parent" || return 0
+    seed=$(mktemp "$parent/early.XXXXXXXX") || return 0
+    if awk 'length($0)==32 && $0 !~ /[^0-9a-f]/ && !seen[$0]++ { print; if (++n == 8192) exit }' \
+        "$previous" >"$seed" && [ -s "$seed" ] && ln "$seed" "$1" 2>/dev/null; then
+        printf 'Metal prewarm: restored %s early pipeline keys\n' "$(awk 'END { print NR }' "$seed")" >&2
+    fi
+    rm -f "$seed"
+}
+
+remember_early_pipelines() {
+    # The cache path reported by translate is the build inside shaders/.
+    target="$(dirname "$(dirname "$1")")/pipelines/early-pipelines.txt"
+    seed_early_pipelines "$target"
+    if [ ! -s "$target" ] && [ -s "$early_history" ]; then
+        previous=$(sed -n '1p' "$early_history")
+        [ ! -s "$previous" ] || return 0
+    fi
+    hint=$(mktemp "$receipts/early-history.XXXXXXXX") || return 0
+    if printf '%s\n' "$target" >"$hint" && mv -f "$hint" "$early_history"; then
+        return 0
+    fi
+    rm -f "$hint"
+}
+
 [ -z "${MIX_METAL_NO_CACHE+x}" ] && [ "${MIX_METAL_NO_ARCHIVE:-0}" != 1 ] ||
     fail 'shader warming requires Metal caching and binary archives'
 
@@ -87,6 +116,8 @@ pack_path="$pack_dir/$(basename "$pack_path")"
 
 pack_version=$(stat -f '%d:%i:%z:%m:%c' "$pack_path")
 title_version=$(stat -f '%d:%i:%z:%m:%c' "$title_path")
+title_key=$(printf '%s\n' "$title_path" "$title_version" "$pack_path" "$pack_version" "${MIX_CONSOLE:-}" | shasum -a 256 | cut -d ' ' -f 1)
+early_history="$receipts/early-$title_key.path"
 binary_id=$(shasum -a 256 "$exe")
 converter_id=$(stat -f '%d:%i:%z:%m:%c' "${MIX_MSC_LIB:?set MIX_MSC_LIB}")
 bridge=$(posix_path "${MIX_METAL_DLL:?set MIX_METAL_DLL}")
@@ -106,11 +137,16 @@ config_id=
 [ ! -f "$config_path" ] || config_id=$(shasum -a 256 "$config_path" | cut -d ' ' -f 1)
 # A progress log gets a different path on every app launch. The config is
 # hashed above, even when the app passes its absolute path to Wine.
+# Ignore playback paths and presentation metadata. The prebuild reads the
+# title, shader pack and translation settings before gameplay starts.
 profile=$(
     env | LC_ALL=C sort | sed -n \
         -e '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_LOG_FILE=/d; /^MIX_PREWARM_BUILD_ROOT=/d' \
         -e '/^MIX_CONFIG=/d; /^MIX_METAL_HUD=/d; /^MIX_METAL_FPS_OVERLAY=/d; /^MIX_GAME_MODE=/d' \
-        -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_/p'
+        -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_LOG=/d; /^MIX_LOG_WINDOW=/d' \
+        -e '/^MIX_DATA_DIR=/d; /^MIX_INPUT_SCRIPT=/d; /^MIX_INPUT_RECORD=/d' \
+        -e '/^MIX_SHOTS=/d; /^MIX_SHOT_TIMES=/d; /^MIX_SHOT_GAME=/d' \
+        -e '/^MIX_GIT_COMMIT=/d; /^MIX_GIT_BRANCH=/d; /^MIX_/p'
 )
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \
@@ -140,6 +176,7 @@ if [ -s "$receipt" ]; then
     fi
     if [ "$valid_build" = 1 ] && has_shader_entries "$shader_dir" && [ -n "$(sed -n "${archives_line}p" "$receipt")" ] &&
         tail -n "+$archives_line" "$receipt" | while IFS= read -r archive; do [ -s "$archive" ] || exit 1; done; then
+        remember_early_pipelines "$shader_dir"
         printf 'Metal prewarm: using the prepared shader and pipeline caches\n' >&2
         if [ -n "${MIX_PREWARM_LOG_FILE:-}" ]; then
             printf 'mixVI prewarm reused\n' >"$MIX_PREWARM_LOG_FILE"
@@ -162,6 +199,12 @@ if [ "$rebuild" = 1 ]; then
     export MIX_SHADER_CACHE_DIR="Z:$build_dir/shaders"
     export MIX_METAL_CACHE="$build_dir"
     cache_dir="$build_dir"
+    seed_early_pipelines "$build_dir/pipelines/early-pipelines.txt"
+elif [ -n "${MIX_SHADER_CACHE_DIR:-}" ]; then
+    shader_root=$(posix_path "$MIX_SHADER_CACHE_DIR")
+    case "$shader_root" in
+        /*) seed_early_pipelines "$(dirname "$shader_root")/pipelines/early-pipelines.txt" ;;
+    esac
 fi
 
 if [ -n "${MIX_PREWARM_LOG_FILE:-}" ]; then
@@ -202,6 +245,7 @@ shader_dir=$(sed -n 's/^cache  *\(.*\) ([0-9][0-9]* MB)$/\1/p' "$log")
 shader_dir=$(posix_path "$shader_dir")
 archives=$(list_metal_archives)
 has_shader_entries "$shader_dir" && [ -n "$archives" ] || fail 'prepared shaders or Metal archives are missing'
+remember_early_pipelines "$shader_dir"
 stamp=$(mktemp "$receipts/receipt.XXXXXXXX")
 {
     if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi

@@ -83,7 +83,7 @@ FIXTURE_PREPARED_CACHE="$fixture/ready build" MIX_PREWARM_REBUILD=1 MIX_GAME_MOD
 
 export MIX_METAL_CACHE="$fixture/cache" MIX_PREWARM_WINDOW=0 MIX_PREWARM_REBUILD=0 WINEPREFIX="$fixture/prefix"
 export MIX_METAL_DLL="$fixture/metal/x86_64-windows/mix_metal.dll"
-export FIXTURE_SHADER_CACHE="$fixture/shaders" FIXTURE_WARM_CALLS="$fixture/warm-calls"
+export FIXTURE_SHADER_CACHE="$fixture/cache-shaders/fixture" FIXTURE_WARM_CALLS="$fixture/warm-calls"
 export FIXTURE_TITLE="$fixture/game files/title.exe" FIXTURE_PACK="$fixture/game files/shaders.rpf"
 mkdir -p "$fixture/game files" "$fixture/metal/x86_64-windows" "$fixture/metal/x86_64-unix" \
     "$FIXTURE_SHADER_CACHE/ab" "$MIX_METAL_CACHE/metal-cache-v1-fixture"
@@ -125,7 +125,10 @@ cd "$fixture"
 printf '# fixture config\n' > mix.toml
 MIX_METAL_HUD=0 MIX_PREWARM_LOG_FILE="$fixture/prepare.log" warm
 MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.toml" \
-    MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
+    MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
+    MIX_INPUT_RECORD="Z:$fixture/recording" MIX_SHOTS="$fixture/shots" \
+    MIX_SHOT_TIMES=120 MIX_SHOT_GAME=180,210 MIX_GIT_COMMIT=fixture MIX_GIT_BRANCH=main \
+    MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
 grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
 [ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
 
@@ -144,10 +147,14 @@ FIXTURE_ARCHIVE_EXTEND=0 MIX_METAL_EXTEND_ARCHIVE=0 FIXTURE_ARCHIVE_WAIT=1 MIX_M
     MIX_PREWARM_LOG_FILE="$fixture/legacy-archive.log" warm
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 5 ]
 
-export MIX_PREWARM_REBUILD=1 MIX_PREWARM_BUILD_ROOT="$fixture/rebuilt"
+export MIX_PREWARM_REBUILD=1 MIX_PREWARM_BUILD_ROOT="$fixture/rebuilt" MIX_PREWARM_SEED_EARLY=1
 first=$(warm)
 [ -s "$first/shaders/fixture/ab/entry" ]
 [ -s "$first/metal-cache-v1-fixture/pipelines.metallib" ]
+mkdir "$first/pipelines"
+key0=0123456789abcdef0123456789abcdef
+key1=fedcba9876543210fedcba9876543210
+printf '%s\n' "$key0" invalid "$key1" "$key0" > "$first/pipelines/early-pipelines.txt"
 [ "$(MIX_METAL_HUD=1 warm)" = "$first" ]
 [ "$(env -u MIX_PREWARM_BUILD_ROOT sh "$root/tools/macos/prewarm-metal.sh" \
     "$fixture/bin/prebuild" "$fixture/mix.exe" "$FIXTURE_TITLE")" = "$first" ]
@@ -156,5 +163,12 @@ second=$(warm)
 [ "$second" != "$first" ]
 [ -s "$second/shaders/fixture/ab/entry" ]
 [ -s "$first/shaders/fixture/ab/entry" ]
+printf '%s\n' "$key0" "$key1" > "$fixture/expected-early-list"
+cmp "$fixture/expected-early-list" "$second/pipelines/early-pipelines.txt"
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 7 ]
-printf 'Metal launch, cache reuse, and full shader rebuild checks passed\n'
+printf 'another title update\n' > "$FIXTURE_TITLE"
+third=$(warm)
+[ "$third" != "$second" ]
+[ ! -e "$third/pipelines/early-pipelines.txt" ]
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 8 ]
+printf 'Metal launch, cache reuse, full shader rebuild, and early pipeline checks passed\n'

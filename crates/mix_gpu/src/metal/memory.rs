@@ -3093,7 +3093,20 @@ fn trim_spans_to_the_budget(
         state.as_ref().map(|s| s.counts.keys().copied().collect()).unwrap_or_default()
     };
     let candidates = super::budget::candidates(&|h| pinned.contains(&h));
-    let take = super::budget::spans_to_take(frame, idle, over, &candidates);
+    // The span budget runs before the device-pressure sweep. Apply the same
+    // protection here so a live bindless address survives either path.
+    let span_ids: std::collections::HashMap<_, _> = if super::budget::keep_named_resident() {
+        SPANS.read().unwrap_or_else(|e| e.into_inner()).values()
+            .filter(|span| span.owned)
+            .map(|span| (span.handle, span.wrap_id))
+            .collect()
+    } else {
+        Default::default()
+    };
+    let (take, kept_named) = super::budget::spans_to_take(frame, idle, over, &candidates, |handle| {
+        span_ids.get(&handle).is_some_and(|&id| crate::descriptor::metal::wrap_in_use(id))
+    });
+    super::budget::note_slot_kept(kept_named);
     let (taken, taken_bytes) = if take.is_empty() { (0, 0) } else { super::budget::taken(&take) };
     // The ones just taken out are what the retirement may now let go: a span
     // whose pages a page table still names stays, as it always has, unless
