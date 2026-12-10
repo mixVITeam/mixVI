@@ -606,7 +606,17 @@ fn temporal_query(desc: *mut Header) -> Option<u32> {
             unsafe { desc.cast::<ProviderVersion>().write(query) };
             Some(OK)
         }
-        _ => None,
+        other => {
+            // A query about a device, or one this route does not know: refused,
+            // and named, because the night run's log is the only way to find out
+            // that the title asked for it.
+            once!(
+                warn,
+                kind = format_args!("{other:#x}"),
+                "FidelityFX: a query MetalFX cannot answer was refused"
+            );
+            None
+        }
     }
 }
 
