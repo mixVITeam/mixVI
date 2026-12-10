@@ -82,7 +82,7 @@ static id<MTLSharedEvent> event;
 static id<MTLEvent> chain_event;
 
 // The classes of the title's queue a submission names
-// (`crates/mix_gpu/src/metal/asyncq.rs`): the main queue, which is the
+// (`crates/mix_gpu/src/asyncq.rs`): the main queue, which is the
 // graphics queue and everything else the title submits to, and the compute
 // queue, whose work `MIX_METAL_ASYNC_QUEUE=1` gives a command queue of its own.
 enum { MQ_MAIN = 0, MQ_COMPUTE = 1, MQ_CLASSES = 2 };
@@ -1130,7 +1130,7 @@ static void stats_maybe_report_locked(void)
             late_mean, late_worst,
             atomic_exchange(&fg_repeat_shown, 0), conf_mean_pct);
     // The same window's census by the class of the title's queue each command
-    // buffer came from (`crates/mix_gpu/src/metal/asyncq.rs`): the graphics
+    // buffer came from (`crates/mix_gpu/src/asyncq.rs`): the graphics
     // queue's work, and the compute queue's, which `MIX_METAL_ASYNC_QUEUE=1`
     // gives a command queue of its own. A class with no work still prints: a
     // run with no compute submissions is what says the title has none here.
@@ -5792,7 +5792,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 // `queue` is the class of the title queue the work came from
-// (crates/mix_gpu/src/metal/asyncq.rs): 0 the main queue, 1 the compute queue.
+// (crates/mix_gpu/src/asyncq.rs): 0 the main queue, 1 the compute queue.
 // Counted under `MIX_METAL_STATS=1`; with `MIX_METAL_ASYNC_QUEUE=1` class 1
 // gets a command queue of its own.
 // `wait_queue` and `wait_serial` are the one dependency a submission states
