@@ -16,7 +16,7 @@ pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;

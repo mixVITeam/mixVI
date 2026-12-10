@@ -1,8 +1,16 @@
 //! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API, served by the
 //! host's PC build of it on the host GPU when the user names a folder that
-//! holds one (`MIX_FIDELITYFX_DIR`). Without it, or if it offers no
+//! holds one (`MIX_FIDELITYFX_DIR`), or by MetalFX's temporal scaler when
+//! `MIX_METALFX=temporal`. Without either, or if the PC build offers no
 //! upscaler for the host GPU, this module stays out of the registry and the
 //! title's own console DLLs run as before.
+//!
+//! The MetalFX route answers the same five functions and needs no DLL at all:
+//! the context is a word, the queries (jitter phases and offsets, memory) are
+//! answered from the sizes the title asks about, and a dispatch becomes one
+//! temporal pass in the bridge — colour at render size straight to the
+//! bridge's output, with the depth and motion vectors the title hands over.
+//! The title's own upscale never runs: this is the call that would run it.
 //!
 //! Both builds have the same API (the FidelityFX SDK's, MIT): five functions
 //! over chains of descriptions, each starting with a type id and the next
@@ -18,15 +26,30 @@
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{CStr, c_char, c_void};
+// AMD's DLL route is a Windows host's, and so is the dispatch into it; the
+// parameter mapping at the bottom is arithmetic, so its tests run on the build
+// host too (that is what the module's `cfg(any(windows, test))` is for).
+use std::ffi::c_void;
+#[cfg(windows)]
+use std::ffi::{CStr, c_char};
+use std::ffi::OsStr;
+#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
+use std::ptr::dangling_mut;
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
+#[cfg(windows)]
 use std::sync::OnceLock;
 
+#[cfg(windows)]
 use mix_gpu::object::Object;
+#[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+#[cfg(windows)]
 use windows::core::Interface;
 
+#[cfg(windows)]
 use crate::{HleModule, hle_export};
 
 /// The PC build's upscaler, which has the five functions itself.
@@ -84,16 +107,50 @@ struct Resource {
 }
 
 /// One upscaling: the command list, then colour, depth, motion vectors,
-/// exposure, reactive mask, transparency mask and output; then jitter,
-/// motion-vector scale, sizes, sharpening, frame time, pre-exposure, reset,
-/// camera and flags, which pass through.
+/// exposure, reactive mask, transparency mask and output; then the values
+/// below, which AMD's description carries after its resources.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DispatchUpscale {
     header: Header,
     list: *mut c_void,
     resources: [Resource; 7],
-    rest: [u32; 18],
+    rest: Rest,
+}
+
+/// What an upscaling is told after its seven resources: the words AMD's
+/// `FfxUpscaleDispatchDescription` puts there, in its order. Named once, with
+/// a test on each one's place, so that a wrong index cannot silently become a
+/// jitter of 300.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rest {
+    /// The subpixel offset the title rendered the colour texture with, in
+    /// pixels of the colour texture.
+    jitter: [f32; 2],
+    /// The title's scale from a motion-vector texel to what it means.
+    motion_scale: [f32; 2],
+    /// The render size of the colour texture (the title's).
+    render: [u32; 2],
+    /// The size the title wants its own output at; nothing reads that output
+    /// on the MetalFX route.
+    output: [u32; 2],
+    /// Whether sharpening is on, and how much.
+    sharpen: u32,
+    sharpness: f32,
+    /// The frame's length, in milliseconds.
+    frame_ms: f32,
+    /// What the colour texture is pre-multiplied by.
+    pre_exposure: f32,
+    /// Nonzero on the first frame and after a camera cut: history is dropped.
+    reset: u32,
+    /// The camera, swapped when the depth is inverted: the title passes near
+    /// 1000 and far 0.1 for an inverted depth buffer.
+    near: f32,
+    far: f32,
+    fov: f32,
+    meters: f32,
+    flags: u32,
 }
 
 const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
@@ -101,6 +158,7 @@ const _: () = assert!(size_of::<Resource>() == 0x30);
 const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
 
 /// The versions a backend offers: count in and out, ids, names.
+#[cfg(windows)]
 #[repr(C)]
 struct GetVersions {
     header: Header,
@@ -111,6 +169,7 @@ struct GetVersions {
     names: *mut *const c_char,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct ProviderVersion {
     header: Header,
@@ -118,11 +177,15 @@ struct ProviderVersion {
     name: *const c_char,
 }
 
+#[cfg(windows)]
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
+#[cfg(windows)]
 type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
 /// Configure, query and dispatch.
+#[cfg(windows)]
 type Call = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
 
+#[cfg(windows)]
 struct Host {
     create: Create,
     destroy: Destroy,
@@ -133,10 +196,13 @@ struct Host {
 }
 
 // SAFETY: D3D12 devices are free-threaded; the rest is code.
+#[cfg(windows)]
 unsafe impl Send for Host {}
 // SAFETY: as above.
+#[cfg(windows)]
 unsafe impl Sync for Host {}
 
+#[cfg(windows)]
 static HOST: OnceLock<Host> = OnceLock::new();
 
 macro_rules! once {
@@ -150,7 +216,15 @@ macro_rules! once {
 /// (`MIX_FIDELITYFX_DIR`) if it offers one for the host GPU; else the
 /// title's own DLLs run. Call once, before the import registry is first
 /// used: it holds this module only when serving.
+#[cfg(windows)]
 pub fn use_host_dir(dir: Option<&Path>) {
+    if temporal() {
+        tracing::info!(
+            "FidelityFX: MIX_METALFX=temporal answers the title's upscaler with MetalFX's temporal scaler; \
+             no AMD DLL is loaded"
+        );
+        return;
+    }
     let Some(dir) = dir else {
         tracing::info!(
             "no FidelityFX folder (MIX_FIDELITYFX_DIR): a title's own FidelityFX DLLs run"
@@ -169,11 +243,24 @@ pub fn use_host_dir(dir: Option<&Path>) {
     }
 }
 
-/// Whether the host's FidelityFX serves the title's.
+/// Whether the host's FidelityFX serves the title's: AMD's DLL when one was
+/// loaded, else the MetalFX temporal scaler when `MIX_METALFX=temporal`.
 pub(crate) fn serving() -> bool {
+    host_dll() || temporal()
+}
+
+#[cfg(windows)]
+fn host_dll() -> bool {
     HOST.get().is_some()
 }
 
+/// There is no AMD DLL to load without a Windows host.
+#[cfg(not(windows))]
+fn host_dll() -> bool {
+    false
+}
+
+#[cfg(windows)]
 fn load(dir: &Path) -> Result<(Host, String), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
@@ -220,6 +307,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
 
 /// The upscaler versions the host DLL offers for the host GPU, by name; an
 /// error if none.
+#[cfg(windows)]
 fn versions(host: &Host) -> Result<String, String> {
     let mut count = 0u64;
     let mut query = GetVersions {
@@ -286,11 +374,296 @@ fn host_state(state: u32) -> Option<u32> {
     })
 }
 
+// --------------------------------------------------------------- the mapping ---
+//
+// What the title's upscaling hands over, read the way MetalFX's temporal scaler
+// wants it. Each of these is a place the picture is won or lost, so each is a
+// function of its own with a test, and the two signs that only a run can settle
+// are switches.
+
+/// Whether the MetalFX temporal scaler serves the title's own upscale:
+/// `MIX_METALFX=temporal`. `spatial`, `1` and unset keep today's path, and so
+/// does AMD's DLL: `temporal` takes neither.
+pub(crate) fn temporal() -> bool {
+    temporal_of(std::env::var_os("MIX_METALFX").as_deref())
+}
+
+fn temporal_of(mode: Option<&OsStr>) -> bool {
+    mode.is_some_and(|m| m.eq_ignore_ascii_case("temporal"))
+}
+
+/// `MIX_METALFX_MV_SIGN`: 1 (the default) hands the motion vectors over as the
+/// title gives them, -1 flips them. MetalFX wants each one pointing backwards,
+/// at where the pixel was; which way round the title writes them is what one
+/// run shows, not what the code says.
+fn mv_sign() -> f32 {
+    sign_of(std::env::var_os("MIX_METALFX_MV_SIGN").as_deref())
+}
+
+/// `MIX_METALFX_JITTER_SIGN`: the same, for the subpixel jitter.
+fn jitter_sign() -> f32 {
+    sign_of(std::env::var_os("MIX_METALFX_JITTER_SIGN").as_deref())
+}
+
+fn sign_of(value: Option<&OsStr>) -> f32 {
+    match value.and_then(OsStr::to_str).map(str::trim) {
+        Some("-1") => -1.0,
+        _ => 1.0,
+    }
+}
+
+/// MetalFX multiplies a motion-vector texel by this to get pixels of the colour
+/// texture; the title gives a scale for its own value, which is in UV. One
+/// multiply by the render size is the whole conversion.
+fn motion_vector_scale(scale: [f32; 2], render: [u32; 2], sign: f32) -> [f32; 2] {
+    [
+        sign * scale[0] * render[0] as f32,
+        sign * scale[1] * render[1] as f32,
+    ]
+}
+
+/// The subpixel offset the colour was rendered with, in pixels of it: MetalFX
+/// wants what the title already passes, minus a possible sign.
+fn jitter(offset: [f32; 2], sign: f32) -> [f32; 2] {
+    [sign * offset[0], sign * offset[1]]
+}
+
+/// Whether zero is the farthest: the title swaps the camera's planes when the
+/// depth is inverted (near 1000, far 0.1), which is how it tells FSR.
+/// `MIX_METALFX_DEPTH=reversed|forward` overrides it.
+fn depth_reversed_of(near: f32, far: f32, choice: Option<&str>) -> bool {
+    match choice.map(str::trim) {
+        Some("reversed") => true,
+        Some("forward") => false,
+        _ => near > far,
+    }
+}
+
+fn depth_reversed(rest: &Rest) -> bool {
+    depth_reversed_of(rest.near, rest.far, std::env::var("MIX_METALFX_DEPTH").ok().as_deref())
+}
+
+/// The jitter phases FSR2 asks for at these sizes: eight at 1:1, more as the
+/// upscale grows, at most 32. The title divides by it, so it is never 0.
+fn phase_count(render_width: u32, output_width: u32) -> i32 {
+    let ratio = output_width.max(1) as f32 / render_width.max(1) as f32;
+    ((8.0 * ratio * ratio) as i32).clamp(1, 32)
+}
+
+/// FSR2's jitter at `index`: Halton (2, 3), centred on the pixel, in pixels.
+fn jitter_offset(index: i32, phases: i32) -> [f32; 2] {
+    let index = index.rem_euclid(phases.max(1)) as u32;
+    [halton(index, 2) - 0.5, halton(index, 3) - 0.5]
+}
+
+fn halton(index: u32, base: u32) -> f32 {
+    let (mut index, mut f, mut sum) = (index, 1.0f32, 0.0f32);
+    while index > 0 {
+        f /= base as f32;
+        sum += f * (index % base) as f32;
+        index /= base;
+    }
+    sum
+}
+
+/// The context an upscaling arrives with, and the queries around it, answered
+/// without AMD's DLL: the MetalFX scaler needs only what a dispatch hands it.
+#[cfg(windows)]
+const PROVIDER: &CStr = c"MetalFX temporal scaler";
+
+/// The queries the title asks of the upscaler before it dispatches: phases,
+/// jitters, memory.
+#[cfg(windows)]
+const QUERY_PHASES: u64 = 0x1_0004;
+#[cfg(windows)]
+const QUERY_JITTER: u64 = 0x1_0005;
+#[cfg(windows)]
+const QUERY_MEMORY: u64 = 0x1_0008;
+
+/// A phase-count query: the two widths, and the count out.
+#[cfg(windows)]
+#[repr(C)]
+struct PhaseCount {
+    header: Header,
+    render_width: u32,
+    output_width: u32,
+    count: *mut i32,
+}
+
+/// A jitter query: which index of how many phases, and the offset out.
+#[cfg(windows)]
+#[repr(C)]
+struct JitterOffset {
+    header: Header,
+    index: i32,
+    phases: i32,
+    x: *mut f32,
+    y: *mut f32,
+}
+
+/// A memory-usage query: two totals out.
+#[cfg(windows)]
+#[repr(C)]
+struct MemoryUsage {
+    header: Header,
+    usage: *mut [u64; 2],
+}
+
+/// The title's upscaler context, answered without AMD's DLL: everything the
+/// MetalFX scaler needs arrives with a dispatch, so the context is a word that
+/// says one exists and nothing reads.
+#[cfg(windows)]
+fn temporal_context(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if context.is_null() || desc.is_null() {
+        return PARAMETER;
+    }
+    // SAFETY: the title passes a chain of descriptions.
+    let kind = unsafe { (*desc).kind };
+    if kind != CREATE_UPSCALE {
+        once!(
+            warn,
+            kind = format_args!("{kind:#x}"),
+            "FidelityFX: only the upscaler runs on MetalFX; another effect was refused"
+        );
+        return NO_PROVIDER;
+    }
+    // SAFETY: an upscaler description, by its type.
+    let upscale = unsafe { desc.cast::<CreateUpscale>().read() };
+    // SAFETY: the title's out pointer; the word says a context exists and
+    // nothing dereferences it.
+    unsafe { *context = dangling_mut::<c_void>() };
+    tracing::info!(
+        render = ?upscale.max_render,
+        output = ?upscale.max_output,
+        flags = format_args!("{:#x}", upscale.flags),
+        "FidelityFX: the title's upscaler context, served by MetalFX's temporal scaler"
+    );
+    OK
+}
+
+/// The queries the title makes of the upscaler it thinks it has, answered with
+/// what this route can say; `None` for a query about a device, which only AMD's
+/// DLL knows how to read.
+#[cfg(windows)]
+fn temporal_query(desc: *mut Header) -> Option<u32> {
+    if desc.is_null() {
+        return Some(PARAMETER);
+    }
+    // SAFETY: the title passes a description of one of these.
+    let kind = unsafe { (*desc).kind };
+    match kind {
+        QUERY_PHASES => {
+            // SAFETY: a phase-count query, by its type.
+            let query = unsafe { desc.cast::<PhaseCount>().read() };
+            if query.count.is_null() {
+                return Some(PARAMETER);
+            }
+            let phases = phase_count(query.render_width, query.output_width);
+            // SAFETY: the title's out pointer.
+            unsafe { *query.count = phases };
+            once!(
+                info,
+                render = query.render_width,
+                output = query.output_width,
+                phases,
+                "FidelityFX: the jitter phases the title asks for"
+            );
+            Some(OK)
+        }
+        QUERY_JITTER => {
+            // SAFETY: a jitter query, by its type.
+            let query = unsafe { desc.cast::<JitterOffset>().read() };
+            if query.x.is_null() || query.y.is_null() {
+                return Some(PARAMETER);
+            }
+            let [x, y] = jitter_offset(query.index, query.phases);
+            // SAFETY: the title's out pointers.
+            unsafe {
+                *query.x = x;
+                *query.y = y;
+            }
+            Some(OK)
+        }
+        QUERY_MEMORY => {
+            // SAFETY: a memory query, by its type.
+            let query = unsafe { desc.cast::<MemoryUsage>().read() };
+            if query.usage.is_null() {
+                return Some(PARAMETER);
+            }
+            // Nothing is allocated for the title: the scaler's history is
+            // MetalFX's own memory. A plausible nonzero pair, so a budget read
+            // does not take zero for "not supported".
+            // SAFETY: the title's out pointer.
+            unsafe { *query.usage = [1 << 20, 4 << 20] };
+            Some(OK)
+        }
+        GET_PROVIDER_VERSION => {
+            // SAFETY: a provider query, by its type.
+            let mut query = unsafe { desc.cast::<ProviderVersion>().read() };
+            query.id = 0;
+            query.name = PROVIDER.as_ptr();
+            // SAFETY: as above.
+            unsafe { desc.cast::<ProviderVersion>().write(query) };
+            Some(OK)
+        }
+        _ => None,
+    }
+}
+
+/// Serves one upscaling with the bridge's MetalFX temporal scaler: the colour at
+/// render size straight to the bridge's own output, in one pass, with the depth
+/// and motion vectors the title handed over. The title's own upscale does not
+/// run, and the bridge skips its spatial pass for that frame.
+#[cfg(windows)]
+fn temporal_upscale(dispatch: &DispatchUpscale) -> u32 {
+    let missing = [(0usize, "colour"), (1, "depth"), (2, "motion vectors")]
+        .into_iter()
+        .find(|(index, _)| dispatch.resources[*index].resource.is_null());
+    if let Some((_, name)) = missing {
+        once!(
+            warn,
+            name,
+            "FidelityFX: the title's upscaling has no {name} texture: the picture is not upscaled"
+        );
+        return PARAMETER;
+    }
+    let texture = |index: usize| {
+        let resource = dispatch.resources[index].resource;
+        (!resource.is_null()).then(|| resource.cast::<Object>().cast_const())
+    };
+    let required = |index: usize| dispatch.resources[index].resource.cast::<Object>().cast_const();
+    let rest = &dispatch.rest;
+    let upscale = mix_gpu::external::TemporalUpscale {
+        color: required(0),
+        depth: required(1),
+        motion: required(2),
+        exposure: texture(3),
+        reactive: texture(4),
+        render: rest.render,
+        jitter: jitter(rest.jitter, jitter_sign()),
+        motion_scale: motion_vector_scale(rest.motion_scale, rest.render, mv_sign()),
+        pre_exposure: rest.pre_exposure,
+        reset: rest.reset != 0,
+        depth_reversed: depth_reversed(rest),
+    };
+    match mix_gpu::external::metalfx_temporal(&upscale) {
+        Ok(()) => OK,
+        Err(why) => {
+            once!(warn, why, "FidelityFX: MetalFX cannot upscale this frame: {why}");
+            PARAMETER
+        }
+    }
+}
+
+#[cfg(windows)]
 extern "C" fn ffxCreateContext(
     context: *mut *mut c_void,
     desc: *mut Header,
     memory: *const c_void,
 ) -> u32 {
+    if temporal() {
+        return temporal_context(context, desc);
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -347,6 +720,7 @@ extern "C" fn ffxCreateContext(
     OK
 }
 
+#[cfg(windows)]
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
     // SAFETY: the title passes its context.
     HOST.get()
@@ -354,13 +728,18 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 }
 
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
+#[cfg(windows)]
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })
 }
 
+#[cfg(windows)]
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if temporal() {
+        return temporal_query(desc).unwrap_or(PARAMETER);
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -382,7 +761,26 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     unsafe { (host.query)(context, desc) }
 }
 
+#[cfg(windows)]
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    if temporal() {
+        if desc.is_null() {
+            return PARAMETER;
+        }
+        // SAFETY: the title passes a description.
+        let kind = unsafe { (*desc).kind };
+        if kind != DISPATCH_UPSCALE {
+            once!(
+                warn,
+                kind = format_args!("{kind:#x}"),
+                "FidelityFX: only upscaling runs on MetalFX; a dispatch was refused"
+            );
+            return UNKNOWN_TYPE;
+        }
+        // SAFETY: an upscaling, by its type.
+        let dispatch = unsafe { desc.cast::<DispatchUpscale>().read() };
+        return temporal_upscale(&dispatch);
+    }
     let Some(host) = HOST.get() else {
         return NO_PROVIDER;
     };
@@ -437,10 +835,18 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     .unwrap_or(PARAMETER)
 }
 
+/// The library names the title imports: the loader, and (on the MetalFX route
+/// only) the upscaler behind it, which would otherwise be AMD's to serve.
+#[cfg(windows)]
+const LOADER: [&str; 1] = ["amd_fidelityfx_loader_xbox.dll"];
+#[cfg(windows)]
+const LOADER_AND_UPSCALER: [&str; 2] = ["amd_fidelityfx_loader_xbox.dll", DLL];
+
+#[cfg(windows)]
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "fidelityfx",
-        dlls: &["amd_fidelityfx_loader_xbox.dll"],
+        dlls: if temporal() { &LOADER_AND_UPSCALER } else { &LOADER },
         exports: vec![
             hle_export!(ffxConfigure),
             hle_export!(ffxCreateContext),
@@ -454,6 +860,7 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ptr::null_mut;
 
     fn header(kind: u64, next: *mut Header) -> Header {
         Header { kind, next }
@@ -493,6 +900,7 @@ mod tests {
     }
 
     /// Without the PC build the title's own DLL serves its imports.
+    #[cfg(windows)]
     #[test]
     fn without_the_dll_the_titles_own_runs() {
         let dir = tempfile::tempdir().unwrap();
@@ -515,5 +923,148 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    // ------------------------------------------------------------- the mapping ---
+
+    /// The 18 words an upscaling carries, each where AMD's description puts it:
+    /// a wrong index would silently become a jitter of 300.
+    #[test]
+    fn the_dispatched_words_are_where_amd_puts_them() {
+        assert_eq!(size_of::<Rest>(), 18 * 4);
+        let rest = Rest {
+            jitter: [0.5, -0.25],
+            motion_scale: [1.0 / 960.0, 1.0 / 540.0],
+            render: [1600, 900],
+            output: [1920, 1080],
+            sharpen: 1,
+            sharpness: 0.25,
+            frame_ms: 33.5,
+            pre_exposure: 2.0,
+            reset: 1,
+            near: 1000.0,
+            far: 0.1,
+            fov: 1.25,
+            meters: 0.5,
+            flags: 0x3,
+        };
+        // SAFETY: 18 words either way.
+        let words: [u32; 18] = unsafe { std::mem::transmute(rest) };
+        assert_eq!(words[0], 0.5f32.to_bits());
+        assert_eq!(words[1], (-0.25f32).to_bits());
+        assert_eq!(words[2], (1.0f32 / 960.0).to_bits());
+        assert_eq!(words[3], (1.0f32 / 540.0).to_bits());
+        assert_eq!(words[4], 1600);
+        assert_eq!(words[5], 900);
+        assert_eq!(words[6], 1920);
+        assert_eq!(words[7], 1080);
+        assert_eq!(words[8], 1);
+        assert_eq!(words[9], 0.25f32.to_bits());
+        assert_eq!(words[10], 33.5f32.to_bits());
+        assert_eq!(words[11], 2.0f32.to_bits());
+        assert_eq!(words[12], 1);
+        assert_eq!(words[13], 1000.0f32.to_bits());
+        assert_eq!(words[14], 0.1f32.to_bits());
+        assert_eq!(words[15], 1.25f32.to_bits());
+        assert_eq!(words[16], 0.5f32.to_bits());
+        assert_eq!(words[17], 0x3);
+    }
+
+    /// MetalFX wants pixels of the colour texture per unit of motion vector; the
+    /// title's scale is in UV, so the render size is the difference. The plan's
+    /// own example: (1/960, 1/540) on a 1600x900 render is 1.6667 both ways.
+    #[test]
+    fn the_motion_vector_scale_is_pixels_of_the_colour_texture() {
+        let scale = motion_vector_scale([1.0 / 960.0, 1.0 / 540.0], [1600, 900], 1.0);
+        assert!((scale[0] - 1.666_666_7).abs() < 1e-6, "{scale:?}");
+        assert!((scale[1] - 1.666_666_7).abs() < 1e-6, "{scale:?}");
+        // Negative scales are the title's too: they stay negative.
+        let flipped = motion_vector_scale([-1.0 / 960.0, 1.0 / 540.0], [1600, 900], 1.0);
+        assert!(flipped[0] < 0.0 && flipped[1] > 0.0, "{flipped:?}");
+        // The one sign only a run settles.
+        let other = motion_vector_scale([1.0 / 960.0, 1.0 / 540.0], [1600, 900], -1.0);
+        assert!((other[0] + scale[0]).abs() < 1e-6, "{other:?}");
+    }
+
+    /// The jitter is already what MetalFX wants, in pixels: it passes through,
+    /// with the switch for its sign.
+    #[test]
+    fn the_jitter_is_pixels_and_passes_through() {
+        assert_eq!(jitter([0.5, -0.5], 1.0), [0.5, -0.5]);
+        assert_eq!(jitter([0.5, -0.5], -1.0), [-0.5, 0.5]);
+    }
+
+    /// The title swaps the camera's planes for an inverted depth buffer, which
+    /// is what it tells FSR; zero is the farthest there.
+    #[test]
+    fn the_depth_is_reversed_when_the_camera_is_swapped() {
+        assert!(depth_reversed_of(1000.0, 0.1, None));
+        assert!(!depth_reversed_of(0.1, 1000.0, None));
+        assert!(depth_reversed_of(0.1, 1000.0, Some("reversed")));
+        assert!(!depth_reversed_of(1000.0, 0.1, Some("forward")));
+        // Anything else is the camera's.
+        assert!(depth_reversed_of(1000.0, 0.1, Some("yes")));
+    }
+
+    /// The reset word is the title's own: it sets it on the first frame and
+    /// after a camera cut, and history has to go with it.
+    #[test]
+    fn the_title_resets_the_history_itself() {
+        let reset = |word: u32| word != 0;
+        assert!(reset(1));
+        assert!(!reset(0));
+        // 1.0 as float bits is not the title's spelling, but it is nonzero.
+        assert!(reset(1.0f32.to_bits()));
+    }
+
+    /// FSR2's phases: eight at 1:1, more as the upscale grows, never zero (the
+    /// title divides by it) and never more than the cap.
+    #[test]
+    fn the_phases_grow_with_the_upscale_and_are_never_zero() {
+        assert_eq!(phase_count(1920, 1920), 8);
+        // 1066x600 -> 1920x1080, the plan's 1.8x.
+        assert_eq!(phase_count(1066, 1920), 25);
+        assert_eq!(phase_count(960, 1920), 32);
+        assert_eq!(phase_count(1, 4096), 32);
+        assert!(phase_count(0, 0) >= 1);
+    }
+
+    /// Halton (2, 3), centred: two indices give two different offsets inside
+    /// half a pixel, and an index past the phase count wraps.
+    #[test]
+    fn the_jitter_sequence_covers_the_pixel() {
+        let first = jitter_offset(0, 26);
+        let second = jitter_offset(1, 26);
+        assert_ne!(first, second);
+        for offset in [first, second, jitter_offset(25, 26)] {
+            for value in offset {
+                assert!((-0.5..=0.5).contains(&value), "{offset:?}");
+            }
+        }
+        assert_eq!(jitter_offset(26, 26), first);
+        // A phase count of zero cannot divide into a sequence.
+        assert_eq!(jitter_offset(3, 0), jitter_offset(0, 1));
+    }
+
+    /// One switch value, and only that one, puts MetalFX in place of the
+    /// title's upscale.
+    #[test]
+    fn only_temporal_takes_the_titles_upscale_away() {
+        let mode = |text: &str| temporal_of(Some(OsStr::new(text)));
+        assert!(mode("temporal"));
+        assert!(mode("Temporal"));
+        for other in ["spatial", "1", "0", "temporal ", ""] {
+            assert!(!mode(other), "{other:?}");
+        }
+        assert!(!temporal_of(None));
+    }
+
+    /// The two signs default to what the title passes and only `-1` flips them.
+    #[test]
+    fn the_signs_default_to_the_titles() {
+        assert_eq!(sign_of(None), 1.0);
+        assert_eq!(sign_of(Some(OsStr::new("1"))), 1.0);
+        assert_eq!(sign_of(Some(OsStr::new("-1"))), -1.0);
+        assert_eq!(sign_of(Some(OsStr::new("-1 "))), -1.0);
     }
 }
