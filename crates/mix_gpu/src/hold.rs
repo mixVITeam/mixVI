@@ -143,8 +143,9 @@ impl<S> Held<S> {
 pub(crate) struct World<'a, S> {
     /// A memory value (address, bytes).
     pub(crate) read: &'a dyn Fn(u64, u8) -> Option<u64>,
-    /// A fence's value.
-    pub(crate) fence: &'a dyn Fn(usize) -> u64,
+    /// A fence's value, asked for `queue`: a fence `Wait` on one queue says
+    /// nothing about another's, and the readiness it met is that queue's.
+    pub(crate) fence: &'a dyn Fn(usize, usize) -> u64,
     /// Runs a piece (a queue, its segments in order) to completion, the
     /// bottom-of-pipe writes included.
     pub(crate) run: &'a mut dyn FnMut(usize, Vec<S>),
@@ -273,7 +274,7 @@ impl<S> Held<S> {
                             true
                         }
                         Some((Item::FenceWait(fence, value), _, fresh)) => {
-                            let ok = (w.fence)(*fence) >= *value;
+                            let ok = (w.fence)(*queue, *fence) >= *value;
                             if !ok {
                                 *fresh = false;
                             }
@@ -386,7 +387,7 @@ mod tests {
 
     fn pump(held: &mut Held<&'static str>, fake: &RefCell<Fake>) -> Pumped {
         let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
-        let fence = |f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
+        let fence = |_: usize, f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
         let mut run = |q: usize, segments: Vec<&'static str>| {
             let mut f = fake.borrow_mut();
             for s in &segments {
@@ -642,6 +643,36 @@ mod tests {
         held.push(1, Item::Signal(5, 2));
         pump(&mut held, &fake);
         assert_eq!(fake.borrow().log, ["signal 5 2", "q2: after"]);
+    }
+
+    /// A fence `Wait` is asked for its value on the queue that holds it: what
+    /// one queue's head met says nothing about another's.
+    #[test]
+    fn a_fence_wait_asks_for_its_own_queues_value() {
+        let fake = RefCell::new(Fake::default());
+        let asked = RefCell::new(Vec::new());
+        let mut held = Held::default();
+        held.push(1, Item::FenceWait(5, 2));
+        held.push(2, Item::FenceWait(5, 2));
+        let read = |_: u64, _| Some(0);
+        let fence = |queue: usize, f: usize| {
+            asked.borrow_mut().push((queue, f));
+            *fake.borrow().fences.get(&f).unwrap_or(&0)
+        };
+        let mut run = |_: usize, _: Vec<&'static str>| {};
+        let mut signal = |_: usize, _: u64| {};
+        let mut owed = |_: &[ValueWait], _: &[&&'static str]| false;
+        held.pump(&mut World {
+            read: &read,
+            fence: &fence,
+            run: &mut run,
+            signal: &mut signal,
+            owed: &mut owed,
+            ahead: false,
+            met_ahead: &|_| false,
+            joining: None,
+        });
+        assert_eq!(asked.borrow().as_slice(), [(1, 5), (2, 5)], "each queue asks for its own head's fence");
     }
 
     /// The frame ends with work held: it stays held (and is reported), and

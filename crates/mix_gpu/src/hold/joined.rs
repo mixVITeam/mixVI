@@ -266,7 +266,7 @@ impl<S> Held<S> {
                         }
                         Some((Item::Signal(..), ..)) => Decision::Signal,
                         Some((Item::FenceWait(fence, value), _, fresh)) => {
-                            if (w.fence)(*fence) >= *value {
+                            if (w.fence)(queue, *fence) >= *value {
                                 Decision::FenceWait { by_piece: false }
                             } else if piece.signals.iter().any(|&(f, v)| f == *fence && v >= *value) {
                                 Decision::FenceWait { by_piece: true }
@@ -402,7 +402,7 @@ mod tests {
 
     fn pump(held: &mut Held<&'static str>, fake: &RefCell<Fake>, cap: usize) -> Pumped {
         let read = |a: u64, _| Some(*fake.borrow().memory.get(&a).unwrap_or(&0));
-        let fence = |f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
+        let fence = |_: usize, f: usize| *fake.borrow().fences.get(&f).unwrap_or(&0);
         let leaves = |s: &&'static str, wait: &ValueWait| {
             let f = fake.borrow();
             let &(at, value) = f.writes.get(s)?.iter().rev().find(|&&(at, _)| wait.reads(at, 8))?;

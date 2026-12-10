@@ -837,14 +837,16 @@ fn pump(s: &mut State, at: Cut) -> u32 {
     // in one of those has to name where it waits (stall_watch).
     let _at = stall_watch::enter(Site::Pump);
     let State { held, .. } = s;
-    // `MIX_METAL_ASYNC_QUEUE=1`: the class of a fence `Signal` this pump's
-    // readiness took from work still in the air, which the piece that runs on
-    // it must wait for on the GPU ([`edge_for`]).
-    let inflight: std::cell::Cell<Option<u8>> = std::cell::Cell::new(None);
-    let fence = |f: usize| {
+    // `MIX_METAL_ASYNC_QUEUE=1`: the class of a fence `Signal` a queue's head
+    // met from work still in the air, which the piece that runs next on that
+    // queue must wait for on the GPU ([`edge_for`]). Per class: this pump walks
+    // every one of the title's queues, and one queue's wait orders that queue's
+    // piece alone.
+    let inflight = asyncq::Inflight::default();
+    let fence = |queue: usize, f: usize| {
         let value = pending_fence_value(f);
-        if value > crate::fence::value(f as This) && inflight.get().is_none() {
-            inflight.set(Some(crate::fence::signal_queue(f as This)));
+        if value > crate::fence::value(f as This) {
+            inflight.note(queue_class(queue), crate::fence::signal_queue(f as This));
         }
         value
     };
@@ -980,7 +982,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         // Order separate command-list segments when concatenated into one
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
-        submit_batch(segments.into_iter().map(|s| (s, true)).collect(), class, edge_for(class, inflight.take()));
+        submit_batch(segments.into_iter().map(|s| (s, true)).collect(), class, edge_for(class, inflight.take(class)));
     };
     let mut run_joined = |queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
         // A piece joined across queues is one command buffer, so it is main
@@ -988,7 +990,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         let class = queue.map_or(asyncq::MAIN, queue_class);
         asyncq::note(class, asyncq::Count::Pieces);
         asyncq::note_by(class, asyncq::Count::Segments, segments.len() as u64);
-        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), class, edge_for(class, inflight.take()));
+        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), class, edge_for(class, inflight.take(class)));
     };
     let leaves = |s: &Arc<Segment>, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
         let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;

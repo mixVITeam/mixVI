@@ -266,7 +266,7 @@ fn pump(held: &mut Holding, why: Why) {
         account().forced += 1;
         tracing::warn!(queue = kind(queue), ?waits, "held work runs without its waits after {VALVE:?} (safety valve)");
     }
-    let fence = |f: usize| crate::fence::value(f as This);
+    let fence = |_: usize, f: usize| crate::fence::value(f as This);
     let started = std::time::Instant::now();
     // In host submissions, and waiting for one the host GPU was left with
     // (`crate::host::unwaited`).

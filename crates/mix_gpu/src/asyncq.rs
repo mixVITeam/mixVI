@@ -67,6 +67,36 @@ pub(super) fn edge(signaller: u8, waiter: u8, serial: u64) -> (u8, u64) {
     }
 }
 
+/// The class of a fence `Signal` a pump's readiness took from work still in the
+/// air, per class of the queue that met it: the piece that runs next on that
+/// class must wait for the signaller on the GPU ([`edge`]). Per class because
+/// one `pump` walks every one of the title's queues, and a wait the compute
+/// queue's head met orders the compute piece, not whichever piece the pump runs
+/// next.
+#[derive(Default)]
+pub(super) struct Inflight(std::cell::Cell<[Option<u8>; CLASSES]>);
+
+impl Inflight {
+    /// Notes that a piece on `waiter`'s class met a `Signal` from `signaller`'s
+    /// class still in the air: the first one it met, which is the piece that
+    /// runs next on that class.
+    pub(super) fn note(&self, waiter: u8, signaller: u8) {
+        let mut slots = self.0.get();
+        if let Some(slot) = slots.get_mut(usize::from(waiter)) && slot.is_none() {
+            *slot = Some(signaller);
+            self.0.set(slots);
+        }
+    }
+
+    /// What `waiter`'s next piece must wait for, and forgets it.
+    pub(super) fn take(&self, waiter: u8) -> Option<u8> {
+        let mut slots = self.0.get();
+        let taken = slots.get_mut(usize::from(waiter))?.take();
+        self.0.set(slots);
+        taken
+    }
+}
+
 /// The class whose watermark says a serial of `class` has finished: with the
 /// compute queue on the one command queue every serial is the main queue's, and
 /// only its watermark is written (`asyncq::on` off). The class itself when the
@@ -269,5 +299,29 @@ mod tests {
         });
         assert_eq!(c[usize::from(COMPUTE)][Count::Segments as usize], 3);
         assert_eq!(counts(false), [[0; Count::Last as usize]; CLASSES]);
+    }
+
+    /// A `Signal` the compute queue's head met in the air orders the compute
+    /// piece, which is the piece that waits for it, and not the graphics
+    /// piece the pump happens to run next.
+    #[test]
+    fn an_inflight_signal_orders_the_queue_that_met_it() {
+        let inflight = Inflight::default();
+        inflight.note(COMPUTE, MAIN);
+        assert_eq!(inflight.take(MAIN), None, "the graphics queue met nothing");
+        assert_eq!(inflight.take(COMPUTE), Some(MAIN), "the compute piece waits for the signaller");
+        assert_eq!(inflight.take(COMPUTE), None, "taken once");
+    }
+
+    /// The first `Signal` a class met is the one its next piece runs behind; a
+    /// later one does not replace it (the piece after it is tested afresh).
+    #[test]
+    fn the_first_signal_a_class_met_stays() {
+        let inflight = Inflight::default();
+        inflight.note(COMPUTE, MAIN);
+        inflight.note(COMPUTE, COMPUTE);
+        assert_eq!(inflight.take(COMPUTE), Some(MAIN));
+        inflight.note(MAIN, COMPUTE);
+        assert_eq!(inflight.take(MAIN), Some(COMPUTE), "each class has its own");
     }
 }
