@@ -225,8 +225,15 @@ if [ "${MIX_GPU:-}" = metal ]; then
   if [ "${MIX_METALFX:-}" = temporal ]; then
     d MIX_UPSCALER 7
     d MIX_UPSCALER_PATCH 0
-    d MIX_OUTPUT 1920x1080
-    d MIX_UI_SIZE 1920x1080
+    # Not `d` for the two sizes: the profile above and the small-memory block
+    # below both set 1280x720, and FSR 4 refuses any output but 1920x1080, so a
+    # `d` here would never be reached and the arm would fail its own gate. Say
+    # so when overriding, rather than changing a run's output silently.
+    if [ "${MIX_OUTPUT:-1920x1080}" != 1920x1080 ]; then
+      echo "play-main-mac.sh: MIX_METALFX=temporal needs MIX_OUTPUT=1920x1080 (FSR 4 ships only its Quality tables for it); MIX_OUTPUT=${MIX_OUTPUT} is replaced" >&2
+    fi
+    export MIX_OUTPUT=1920x1080
+    export MIX_UI_SIZE=1920x1080
   fi
 fi
 d MIX_PATCH_MASKED all
