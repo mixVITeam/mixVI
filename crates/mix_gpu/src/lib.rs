@@ -636,6 +636,36 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 #[cfg(windows)]
 pub use mix_pipeline::make_dir;
 
+/// The Metal bridge's ABI number is in two places, the caller's
+/// (`metal::bridge::ABI`) and the library's (`tools/macos/metal-bridge.sh`,
+/// `#define ABI`). The library refuses every call when they differ
+/// (`init`'s `a->abi != ABI`), so a mismatch leaves the whole Metal port dead
+/// and the only symptom is a run that never starts. Nothing can tie the two
+/// together at build time, so they are compared here.
+#[cfg(test)]
+mod abi_tests {
+    /// The number after `needle`, the rest of its line ignored.
+    fn number_after(text: &str, needle: &str) -> u64 {
+        let at = text.find(needle).unwrap_or_else(|| panic!("no `{needle}` in the file"));
+        let rest = text[at + needle.len()..].trim_start();
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().unwrap_or_else(|_| panic!("no number after `{needle}`"))
+    }
+
+    #[test]
+    fn the_bridge_and_its_caller_agree_on_the_abi() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let caller = std::fs::read_to_string(format!("{manifest}/src/metal/bridge.rs")).unwrap();
+        let library =
+            std::fs::read_to_string(format!("{manifest}/../../tools/macos/metal-bridge.sh")).unwrap();
+        assert_eq!(
+            number_after(&caller, "const ABI: u64 ="),
+            number_after(&library, "#define ABI"),
+            "raise both together: the library fails every call until they agree"
+        );
+    }
+}
+
 #[cfg(test)]
 mod read_file_tests {
     #[test]
