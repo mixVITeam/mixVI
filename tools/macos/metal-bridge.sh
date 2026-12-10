@@ -8893,6 +8893,9 @@ int main(int argc, char **argv) {
         if (!queue) return 3;
         id<MTLTexture> color = nil, depth = nil, motion = nil, out = nil;
         id<MTLFXTemporalScaler> scaler = nil;
+        // A scaler this process has just made has no history: its first encode
+        // resets, whatever the title's own reset says on that frame.
+        int fresh = 0;
         for (;;) {
             struct msg m;
             if (!read_full(fd, &m, sizeof(m))) break;
@@ -8930,6 +8933,7 @@ int main(int argc, char **argv) {
                 r.ok = scaler ? 1 : 0;
                 if (!write_full(fd, &r, sizeof(r))) break;
                 if (!scaler) break;
+                fresh = 1;
                 continue;
             }
             if (m.kind == 2 && scaler) {
@@ -8941,7 +8945,8 @@ int main(int argc, char **argv) {
                 scaler.jitterOffsetX = m.jitter_x;
                 scaler.jitterOffsetY = m.jitter_y;
                 scaler.preExposure = m.pre_exposure;
-                scaler.reset = m.reset ? YES : NO;
+                scaler.reset = (m.reset || fresh) ? YES : NO;
+                fresh = 0;
                 scaler.depthReversed = m.depth_reversed ? YES : NO;
                 scaler.motionVectorScaleX = m.motion_scale_x;
                 scaler.motionVectorScaleY = m.motion_scale_y;
