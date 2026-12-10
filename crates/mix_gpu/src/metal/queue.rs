@@ -617,11 +617,12 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
 
-/// `MIX_METAL_ASYNC_QUEUE=1`: the highest serial committed to each class of the
-/// title's queue. A piece that ran on work still in the air is ordered behind
-/// the last serial its signaller's class committed, which every serial at or
-/// below it covers ([`asyncq::edge`]).
-static LAST_SERIAL: [AtomicU64; asyncq::CLASSES] = [const { AtomicU64::new(0) }; asyncq::CLASSES];
+/// The highest serial committed to each class of the title's queue, the port's
+/// own uploads and detile copies included. A piece that ran on work still in the
+/// air is ordered behind the last serial its signaller's class committed, which
+/// every serial at or below it covers ([`asyncq::edge`]), and a fence `Signal`
+/// is owed at the last serial of the class that signals it.
+static LAST_SERIAL: asyncq::Committed = asyncq::Committed::new();
 
 /// The serial of the last uploads or detile command buffer committed: the
 /// port's own writes into the title's textures, which a piece on another
@@ -655,7 +656,7 @@ fn edge_for(waiter: u8, from: Option<u8>) -> (u8, u64) {
     }
     let mut edge = asyncq::NO_EDGE;
     if let Some(signaller) = from {
-        let serial = LAST_SERIAL[usize::from(signaller)].load(Ordering::Acquire);
+        let serial = LAST_SERIAL.last(signaller);
         edge = asyncq::edge(signaller, waiter, serial);
     }
     if waiter != asyncq::MAIN {
@@ -1978,7 +1979,7 @@ fn workers() {
                                 owe(&mut c.owed, serial, owed);
                                 OWING.notify_one();
                             }
-                            LAST_SERIAL[usize::from(queue)].store(serial, Ordering::Release);
+                            LAST_SERIAL.note(queue, serial);
                             record_committed_token(seq, serial);
                             dispatch_encode(EncodeJob::Batch { cb_handle, serial, queue, wait, words, keep_bytes });
                             continue;
@@ -2035,7 +2036,7 @@ fn workers() {
                             s
                         };
                         if serial.is_some() {
-                            LAST_SERIAL[usize::from(queue)].store(s, Ordering::Release);
+                            LAST_SERIAL.note(queue, s);
                         }
                         record_committed_token(seq, s);
                         drop(_commit);
@@ -2043,6 +2044,9 @@ fn workers() {
                     SubmitJob::Uploads { seq, mut stream, staging } => {
                         if parallel && let Some((cb_handle, serial)) = m.begin_submit() {
                             UPLOADS_SERIAL.store(serial, Ordering::Release);
+                            // Main queue work as any other: a fence `Signal` is
+                            // owed at it ([`asyncq::Committed`]).
+                            LAST_SERIAL.note(asyncq::MAIN, serial);
                             {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 c.last = c.last.max(serial);
@@ -2061,6 +2065,7 @@ fn workers() {
                         if let Ok(serial) = res {
                             BUFFERS.fetch_add(1, Ordering::Relaxed);
                             UPLOADS_SERIAL.store(serial, Ordering::Release);
+                            LAST_SERIAL.note(asyncq::MAIN, serial);
                         }
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -2112,6 +2117,9 @@ fn workers() {
                             // command queue must wait for them
                             // (`MIX_METAL_ASYNC_QUEUE=1`, [`edge_for`]).
                             UPLOADS_SERIAL.store(serial, Ordering::Release);
+                            // Main queue work as any other: a fence `Signal` is
+                            // owed at it ([`asyncq::Committed`]).
+                            LAST_SERIAL.note(asyncq::MAIN, serial);
                             {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 c.last = c.last.max(serial);
@@ -2139,6 +2147,7 @@ fn workers() {
                                     BUFFERS.fetch_add(1, Ordering::Relaxed);
                                     // As above: the detile's copies.
                                     UPLOADS_SERIAL.store(serial, Ordering::Release);
+                                    LAST_SERIAL.note(asyncq::MAIN, serial);
                                     c.last = c.last.max(serial);
                                     owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
                                     OWING.notify_one();
@@ -2163,7 +2172,12 @@ fn workers() {
                                 // Due once the class that signals it has run
                                 // the work it is behind: its own last serial,
                                 // or the frame's last commit if it has none.
-                                let committed = LAST_SERIAL[usize::from(queue)].load(Ordering::Acquire);
+                                // With one command queue `LAST_SERIAL` records
+                                // every commit on the main queue, the port's own
+                                // uploads and detiles included, so this is the
+                                // frame's last commit of any class, which is
+                                // what main paid it at.
+                                let committed = LAST_SERIAL.last(queue);
                                 let last = if committed == 0 { c.last } else { committed };
                                 owe(
                                     &mut c.owed,

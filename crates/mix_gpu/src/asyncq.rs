@@ -97,6 +97,31 @@ impl Inflight {
     }
 }
 
+/// The last serial each class of the title's queue committed, keyed where the
+/// watermark that says a serial finished is ([`settled_class`]): with one
+/// command queue every commit lands on the main queue's, which is where main
+/// read the serial a fence `Signal` was owed at. The port's own uploads and
+/// detile copies are main queue work and are recorded here too, so a `Signal`
+/// never reaches the title before the copies its work reads have finished.
+pub(super) struct Committed([AtomicU64; CLASSES]);
+
+impl Committed {
+    pub(super) const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; CLASSES])
+    }
+
+    /// Records `serial`, committed for `class`.
+    pub(super) fn note(&self, class: u8, serial: u64) {
+        self.0[usize::from(settled_class(class))].store(serial, Ordering::Release);
+    }
+
+    /// The last serial `class` committed: what a piece, or a fence `Signal`,
+    /// behind that class's work waits for on the GPU.
+    pub(super) fn last(&self, class: u8) -> u64 {
+        self.0[usize::from(settled_class(class))].load(Ordering::Acquire)
+    }
+}
+
 /// The class of the queue that signalled each of a fence's values: whether a
 /// `Wait` for a value crossed to the other class is a question about *that*
 /// value's `Signal`. One class per fence cannot answer it, because a title
@@ -345,6 +370,21 @@ mod tests {
         assert_eq!(inflight.take(MAIN), None, "the graphics queue met nothing");
         assert_eq!(inflight.take(COMPUTE), Some(MAIN), "the compute piece waits for the signaller");
         assert_eq!(inflight.take(COMPUTE), None, "taken once");
+    }
+
+    /// Every commit is recorded where the watermark that finishes it is read:
+    /// with one command queue the port's own uploads - main queue work - are
+    /// what a compute queue's fence `Signal` is owed at, as main owed it at the
+    /// frame's last commit of any class.
+    #[test]
+    fn every_commit_lands_where_its_watermark_is_read() {
+        let committed = Committed::new();
+        assert_eq!(committed.last(COMPUTE), 0);
+        committed.note(MAIN, 500);
+        assert_eq!(committed.last(COMPUTE), 500, "one command queue: the main queue's serial, whichever class asks");
+        committed.note(COMPUTE, 501);
+        assert_eq!(committed.last(MAIN), 501);
+        assert_eq!(committed.last(COMPUTE), 501);
     }
 
     /// A fence the title signals from both queues answers each `Wait` with the
