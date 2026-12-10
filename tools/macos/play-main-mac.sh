@@ -222,7 +222,7 @@ if [ "${MIX_GPU:-}" = metal ]; then
   # does not move that: it patches the title's own upscaler, which this route
   # does not use. The interface follows the output, or it is laid out for
   # 3840x2160 and drawn twice too large.
-  if [ "${MIX_METALFX:-}" = temporal ] || [ "${MIX_METAL_TEMPORAL_UPSCALE:-}" = 1 ]; then
+  if [ "${MIX_METALFX:-}" = temporal ] || [ "${MIX_METAL_TEMPORAL_UPSCALE:-}" = 1 ] || [ "${MIX_METAL_TEMPORAL_UPSCALE:-}" = helper ]; then
     d MIX_UPSCALER 7
     d MIX_UPSCALER_PATCH 0
     # Not `d` for the two sizes: the profile above and the small-memory block
