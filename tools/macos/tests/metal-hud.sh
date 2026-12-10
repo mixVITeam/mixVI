@@ -126,7 +126,7 @@ printf '# fixture config\n' > mix.toml
 MIX_METAL_HUD=0 MIX_PREWARM_LOG_FILE="$fixture/prepare.log" warm
 MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.toml" \
     MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
-    MIX_INPUT_RECORD="Z:$fixture/recording" MIX_SHOTS="$fixture/shots" \
+    MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" \
     MIX_SHOT_TIMES=120 MIX_SHOT_GAME=180,210 MIX_GIT_COMMIT=fixture MIX_GIT_BRANCH=main \
     MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
 grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
