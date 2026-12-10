@@ -1587,6 +1587,15 @@ static NTSTATUS init(void *p)
             SAY(a->err, "no Metal device, queue, event or residency set");
             return 0;
         }
+        // `MIX_METAL_ASYNC_QUEUE=1` asked for the compute queue's own command
+        // queue: without it `submit_class` quietly puts that work back on the
+        // main queue, while the caller still reads `completion_compute`, which
+        // no buffer would ever write, so its first compute fence waits for
+        // ever and nothing in the log says the switch did not take.
+        if (async_queue_on() && (!cqueue || !cchain_event || !cevent)) {
+            SAY(a->err, "MIX_METAL_ASYNC_QUEUE is set but there is no second command queue or event");
+            return 0;
+        }
         completion_word = (_Atomic u64 *)(uintptr_t)a->completion;
         completion2_word = (_Atomic u64 *)(uintptr_t)a->completion_compute;
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
