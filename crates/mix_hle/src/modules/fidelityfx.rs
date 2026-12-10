@@ -413,13 +413,27 @@ fn sign_of(value: Option<&OsStr>) -> f32 {
 }
 
 /// MetalFX multiplies a motion-vector texel by this to get pixels of the colour
-/// texture; the title gives a scale for its own value, which is in UV. One
-/// multiply by the render size is the whole conversion.
+/// texture, and the title's own scale already means exactly that: it hands over
+/// `[1280, 720]` for a 1280x720 render (n28-prison-metalfx), its texels being in
+/// UV. So the conversion is the sign switch and nothing else — multiplying by
+/// the render size again made it `[1638400, 518400]`, which is 1280 pixels of
+/// reprojection per pixel of motion.
 fn motion_vector_scale(scale: [f32; 2], render: [u32; 2], sign: f32) -> [f32; 2] {
-    [
-        sign * scale[0] * render[0] as f32,
-        sign * scale[1] * render[1] as f32,
-    ]
+    let _ = render;
+    [sign * scale[0], sign * scale[1]]
+}
+
+/// Whether a motion-vector scale can mean pixels: a texel offset of at most
+/// `MOTION_SCALE_MAX` screens the other way is already nonsense, and MetalFX
+/// multiplies every texel by it. The squared value this branch shipped was
+/// 1280 screens a texel, so this is the guard against shipping it again.
+const MOTION_SCALE_MAX: f32 = 8.0;
+
+fn motion_scale_is_pixels(scale: [f32; 2], render: [u32; 2]) -> bool {
+    let limit = MOTION_SCALE_MAX * render[0].max(render[1]) as f32;
+    scale
+        .iter()
+        .all(|s| s.is_finite() && s.abs() <= limit)
 }
 
 /// The subpixel offset the colour was rendered with, in pixels of it: MetalFX
@@ -643,6 +657,15 @@ fn temporal_upscale(dispatch: &DispatchUpscale) -> u32 {
     };
     let required = |index: usize| dispatch.resources[index].resource.cast::<Object>().cast_const();
     let rest = &dispatch.rest;
+    if !motion_scale_is_pixels(rest.motion_scale, rest.render) {
+        once!(
+            warn,
+            scale = ?rest.motion_scale,
+            render = ?rest.render,
+            "FidelityFX: the title's motion-vector scale cannot be pixels; the frame is not upscaled"
+        );
+        return PARAMETER;
+    }
     let upscale = mix_gpu::external::TemporalUpscale {
         color: required(0),
         depth: required(1),
@@ -1005,20 +1028,28 @@ mod tests {
         assert_eq!(words[17], 0x3);
     }
 
-    /// MetalFX wants pixels of the colour texture per unit of motion vector; the
-    /// title's scale is in UV, so the render size is the difference. The plan's
-    /// own example: (1/960, 1/540) on a 1600x900 render is 1.6667 both ways.
+    /// MetalFX wants pixels of the colour texture per texel of motion vector, and
+    /// the title's scale is exactly that: `[1280, 720]` for its 1280x720 render
+    /// (n28-prison-metalfx, the first dispatch's own line). Multiplying by the
+    /// render size again — which this branch did — is the defect this pins.
     #[test]
-    fn the_motion_vector_scale_is_pixels_of_the_colour_texture() {
-        let scale = motion_vector_scale([1.0 / 960.0, 1.0 / 540.0], [1600, 900], 1.0);
-        assert!((scale[0] - 1.666_666_7).abs() < 1e-6, "{scale:?}");
-        assert!((scale[1] - 1.666_666_7).abs() < 1e-6, "{scale:?}");
-        // Negative scales are the title's too: they stay negative.
-        let flipped = motion_vector_scale([-1.0 / 960.0, 1.0 / 540.0], [1600, 900], 1.0);
-        assert!(flipped[0] < 0.0 && flipped[1] > 0.0, "{flipped:?}");
+    fn the_motion_vector_scale_is_the_titles_own() {
+        let title = [1280.0f32, 720.0];
+        let scale = motion_vector_scale(title, [1280, 720], 1.0);
+        assert_eq!(scale, title, "pixels per texel, not pixels squared");
+        assert!(motion_scale_is_pixels(scale, [1280, 720]));
+        // What the squared conversion produced, in the runs of 10 December.
+        let squared = [title[0] * 1280.0, title[1] * 720.0];
+        assert!(
+            !motion_scale_is_pixels(squared, [1280, 720]),
+            "1280 screens a texel is not a scale"
+        );
         // The one sign only a run settles.
-        let other = motion_vector_scale([1.0 / 960.0, 1.0 / 540.0], [1600, 900], -1.0);
-        assert!((other[0] + scale[0]).abs() < 1e-6, "{other:?}");
+        assert_eq!(
+            motion_vector_scale([1.5, -2.5], [1280, 720], -1.0),
+            [-1.5, 2.5]
+        );
+        assert!(!motion_scale_is_pixels([f32::NAN, 1.0], [1280, 720]));
     }
 
     /// The jitter is already what MetalFX wants, in pixels: it passes through,
