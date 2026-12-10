@@ -222,7 +222,7 @@ if [ "${MIX_GPU:-}" = metal ]; then
   # does not move that: it patches the title's own upscaler, which this route
   # does not use. The interface follows the output, or it is laid out for
   # 3840x2160 and drawn twice too large.
-  if [ "${MIX_METALFX:-}" = temporal ]; then
+  if [ "${MIX_METALFX:-}" = temporal ] || [ "${MIX_METAL_TEMPORAL_UPSCALE:-}" = 1 ]; then
     d MIX_UPSCALER 7
     d MIX_UPSCALER_PATCH 0
     # Not `d` for the two sizes: the profile above and the small-memory block
@@ -230,7 +230,7 @@ if [ "${MIX_GPU:-}" = metal ]; then
     # `d` here would never be reached and the arm would fail its own gate. Say
     # so when overriding, rather than changing a run's output silently.
     if [ "${MIX_OUTPUT:-1920x1080}" != 1920x1080 ]; then
-      echo "play-main-mac.sh: MIX_METALFX=temporal needs MIX_OUTPUT=1920x1080 (FSR 4 ships only its Quality tables for it); MIX_OUTPUT=${MIX_OUTPUT} is replaced" >&2
+      echo "play-main-mac.sh: MIX_METAL_TEMPORAL_UPSCALE=1 (or MIX_METALFX=temporal) needs MIX_OUTPUT=1920x1080 (FSR 4 ships only its Quality tables for it); MIX_OUTPUT=${MIX_OUTPUT} is replaced" >&2
     fi
     export MIX_OUTPUT=1920x1080
     export MIX_UI_SIZE=1920x1080

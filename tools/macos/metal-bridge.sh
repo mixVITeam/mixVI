@@ -65,6 +65,7 @@ build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
@@ -1375,7 +1376,15 @@ static void mfx_init(void)
     const char *mode = getenv("MIX_METALFX");
     mfx_spatial_enabled = mfx_spatial_ok && mode &&
         (strcasecmp(mode, "spatial") == 0 || strcmp(mode, "1") == 0);
-    mfx_temporal_enabled = mfx_temporal_ok && mode && strcasecmp(mode, "temporal") == 0;
+    // `MIX_METAL_TEMPORAL_UPSCALE=1`: the temporal route under its own name, so
+    // an arm that experiments with upscaling does not have to move
+    // `MIX_METALFX`, which the launcher sets to `spatial` and which every
+    // measured run has used. `MIX_METALFX=temporal` still selects it.
+    const char *tu = getenv("MIX_METAL_TEMPORAL_UPSCALE");
+    int tu_on = tu && (strcmp(tu, "1") == 0 || strcasecmp(tu, "on") == 0 ||
+                       strcasecmp(tu, "temporal") == 0);
+    mfx_temporal_enabled = mfx_temporal_ok &&
+        (tu_on || (mode && strcasecmp(mode, "temporal") == 0));
     const char *trace = getenv("MIX_METALFX_TRACE");
     mfx_trace = trace && strcmp(trace, "1") == 0;
     const char *output = getenv("MIX_METALFX_OUTPUT");
@@ -1400,6 +1409,27 @@ static void mfx_init(void)
                 mfx_spatial_ok, (unsigned long)mfx_drawable_size.width,
                 (unsigned long)mfx_drawable_size.height);
     }
+}
+
+// Whether this process runs x86_64 through Rosetta. The ANE refuses MetalFX's
+// temporal model compile in a translated process (`doCompileModel:csIdentity:
+// sandboxExtension:options:qos:withReply:: Bad argument`), and the scaler then
+// waits a fixed 4.0 s inside its first command buffer for a reply that never
+// comes. Measured on an M5 Pro: the same probe built arm64 creates the scaler
+// in 191 ms and prints no such line; built `-arch x86_64` and run with no
+// sandbox at all it prints the line and its first encode takes 4033 ms, with
+// `GPUStartTime`/`GPUEndTime` 4011 ms apart against 21 ms of kernels. The wait
+// is therefore on the GPU timeline, which is what a watchdog kills and what
+// taints the context afterwards (n28-prison-metalfx). No descriptor setting
+// avoids it: MetalFX ships a GPU and an ANE form of each network and has no
+// property that picks one.
+static int mfx_translated(void)
+{
+    int translated = 0;
+    size_t size = sizeof(translated);
+    if (sysctlbyname("sysctl.proc_translated", &translated, &size, NULL, 0) != 0)
+        return 0;
+    return translated;
 }
 
 // The scaler, made and RUN once at init, before a frame is drawn. Two reasons:
@@ -1488,6 +1518,11 @@ static void mfx_temporal_warm(void)
                 "first encode %s (%.0f ms); the title's own picture is shown as before, and "
                 "MIX_METALFX=spatial is the path to run\n",
                 (double)(made - started) / 1e6, ran ? "was too slow" : "did not complete", ran_ms);
+        if (mfx_translated())
+            fprintf(stderr, "mix_metal: MetalFX temporal: this process is x86_64 under Rosetta, "
+                    "and the Neural Engine refuses MetalFX's model compile there; the scaler "
+                    "waits 4.0 s on the GPU timeline for that reply, which no descriptor setting "
+                    "avoids. Only an arm64 process can run it, so temporal stays off here\n");
         mfx_temporal_enabled = 0;
         return;
     }
