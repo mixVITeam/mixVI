@@ -69,6 +69,9 @@ const HOST_BACKEND: u64 = 2;
 const GET_VERSIONS: u64 = 4;
 const GET_PROVIDER_VERSION: u64 = 6;
 const MEMORY_USAGE_WITH_DEVICE: u64 = 0x1_0009;
+/// A version description in a create chain: the id (from the versions query)
+/// of the upscaler build to make.
+const CREATE_UPSCALE_VERSION: u64 = 0x1_000b;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -94,6 +97,16 @@ struct CreateUpscale {
 struct Backend {
     header: Header,
     device: *mut c_void,
+}
+
+/// Which version of the effect to make (`ffxCreateContextDescUpscaleVersion`):
+/// an id from the versions query. A v2 build of the upscaler carries both FSR 4
+/// (a neural network) and the FSR 3.1 line (analytic compute) and picks between
+/// them by this id, so a chain without one gets whatever it prefers.
+#[repr(C)]
+struct Version {
+    header: Header,
+    id: u64,
 }
 
 /// A resource, its description (type, format, sizes, mips, flags, usage)
@@ -187,6 +200,9 @@ type Call = unsafe extern "C" fn(*mut *mut c_void, *mut Header) -> u32;
 
 #[cfg(windows)]
 struct Host {
+    /// The upscaler build to ask for, from [`analytic_version`]; `None` leaves
+    /// the title's chain as it is.
+    version: Option<(u64, String)>,
     create: Create,
     destroy: Destroy,
     configure: Call,
@@ -233,7 +249,22 @@ pub fn use_host_dir(dir: Option<&Path>) {
     };
     match load(dir) {
         Ok((host, versions)) => {
-            tracing::info!(folder = %dir.display(), versions, "FidelityFX: the host's upscaler serves the title's");
+            match &host.version {
+                Some((id, name)) => tracing::info!(
+                    folder = %dir.display(),
+                    versions,
+                    version = %name,
+                    id = format_args!("{id:#x}"),
+                    "FidelityFX: the host's upscaler serves the title's, at the newest analytic \
+                     (non-neural) version it offers"
+                ),
+                None => tracing::warn!(
+                    folder = %dir.display(),
+                    versions,
+                    "FidelityFX: the host offers no FSR 3.1 upscaler, only neural versions it \
+                     cannot run on a translated process; leaving the choice to the build"
+                ),
+            }
             let _ = HOST.set(host);
         }
         Err(why) => tracing::warn!(
@@ -291,8 +322,9 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     };
     let device = mix_gpu::external::host_device().ok_or("there is no host GPU")?;
     // SAFETY: the API's exports, with its signatures.
-    let host = unsafe {
+    let mut host = unsafe {
         Host {
+            version: None,
             create: std::mem::transmute::<*const c_void, Create>(find(c"ffxCreateContext")?),
             destroy: std::mem::transmute::<*const c_void, Destroy>(find(c"ffxDestroyContext")?),
             configure: std::mem::transmute::<*const c_void, Call>(find(c"ffxConfigure")?),
@@ -301,14 +333,20 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             device,
         }
     };
-    let versions = versions(&host)?;
-    Ok((host, versions))
+    let offered = versions(&host).inspect_err(|_| ())?;
+    host.version = analytic_version(&offered).cloned();
+    let names = offered
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok((host, names))
 }
 
 /// The upscaler versions the host DLL offers for the host GPU, by name; an
 /// error if none.
 #[cfg(windows)]
-fn versions(host: &Host) -> Result<String, String> {
+fn versions(host: &Host) -> Result<Vec<(u64, String)>, String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -329,16 +367,43 @@ fn versions(host: &Host) -> Result<String, String> {
         ));
     }
     let mut names = vec![null::<c_char>(); count as usize];
+    let mut ids = vec![0u64; count as usize];
     query.names = names.as_mut_ptr();
-    // SAFETY: as above, with room for `count` names.
+    query.ids = ids.as_mut_ptr();
+    // SAFETY: as above, with room for `count` names and ids.
     unsafe { (host.query)(null_mut(), &mut query.header) };
     Ok(names
         .iter()
-        .filter(|n| !n.is_null())
+        .zip(ids)
+        .filter(|(n, _)| !n.is_null())
         // SAFETY: NUL-terminated names the DLL keeps.
-        .map(|&n| unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(", "))
+        .map(|(&n, id)| (id, unsafe { CStr::from_ptr(n) }.to_string_lossy().into_owned()))
+        .collect())
+}
+
+/// The newest analytic upscaler a v2 build offers: the highest FSR 3.1.x, never
+/// FSR 4. FSR 4's upscaler is a neural network, and MetalFX's is refused in a
+/// translated process for the same reason (`docs/macos.md`, `MIX_METALFX`), so
+/// a v2 DLL left to its own choice would pick the one version that cannot run
+/// here. `None` when the build offers no 3.1, which leaves the chain as the
+/// title gave it.
+fn analytic_version(versions: &[(u64, String)]) -> Option<&(u64, String)> {
+    /// The version numbers in a name like `FSR 3.1.4`, in order.
+    fn numbers(name: &str) -> Vec<u32> {
+        name.split(|c: char| !c.is_ascii_digit() && c != '.')
+            .filter(|part| !part.is_empty())
+            .flat_map(|part| part.split('.'))
+            .filter_map(|n| n.parse::<u32>().ok())
+            .collect()
+    }
+    versions
+        .iter()
+        .filter(|(_, name)| {
+            let n = numbers(name);
+            // 3.1 and its revisions: not 4, whose first number is 4.
+            n.first() == Some(&3) && n.get(1) == Some(&1)
+        })
+        .max_by(|(_, a), (_, b)| numbers(a).cmp(&numbers(b)))
 }
 
 /// Puts the host backend after the title's upscaler description, in place
@@ -737,7 +802,21 @@ extern "C" fn ffxCreateContext(
         },
         device: host.device.as_raw(),
     };
+    // The title's console chain names a console version, which the host build
+    // has never heard of; ours goes directly after the upscaler so it is the
+    // first one the build meets.
+    let mut version = Version {
+        header: Header {
+            kind: CREATE_UPSCALE_VERSION,
+            next: null_mut(),
+        },
+        id: host.version.as_ref().map_or(0, |(id, _)| *id),
+    };
     link(&mut upscale, &mut backend);
+    if host.version.is_some() {
+        version.header.next = upscale.header.next;
+        upscale.header.next = &raw mut version.header;
+    }
     // SAFETY: a PC chain; the title's later descriptions live for the call.
     let code = unsafe { (host.create)(context, &mut upscale.header, memory) };
     if code != OK {
@@ -922,6 +1001,23 @@ mod tests {
 
     fn header(kind: u64, next: *mut Header) -> Header {
         Header { kind, next }
+    }
+
+    /// A v2 build carries FSR 4 (a neural network, which a translated process
+    /// cannot run) and the FSR 3.1 line together, so the chain has to name 3.1's
+    /// newest revision or the build picks the one version that cannot work here.
+    #[test]
+    fn the_newest_analytic_version_wins() {
+        let offered = vec![
+            (0x1, "FSR 1.0".to_string()),
+            (0x4, "FSR 4.0.0".to_string()),
+            (0x2, "FSR 3.1.0".to_string()),
+            (0x3, "FSR 3.1.4".to_string()),
+        ];
+        assert_eq!(analytic_version(&offered).map(|(id, _)| *id), Some(0x3));
+        // Nothing analytic offered: leave the build to its own choice.
+        assert_eq!(analytic_version(&[(0x4, "FSR 4.0.0".to_string())]), None);
+        assert_eq!(analytic_version(&[]), None);
     }
 
     /// The title's chain: upscaler, console backend, version.
