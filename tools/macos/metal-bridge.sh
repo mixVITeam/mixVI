@@ -4462,14 +4462,32 @@ static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
         if (!hcolor || !hdepth || !hmotion) return 0;
         int reset = mfx_temporal_fresh || mfx_temporal_waiting.reset;
         mfx_temporal_fresh = 0;
+        float jitter_x = mfx_f32(mfx_temporal_waiting.jitter_x);
+        float jitter_y = mfx_f32(mfx_temporal_waiting.jitter_y);
+        float scale_x = mfx_f32(mfx_temporal_waiting.motion_scale_x);
+        float scale_y = mfx_f32(mfx_temporal_waiting.motion_scale_y);
         int ran = mfx_helper_frame(commands, present_src, hcolor, hdepth, hmotion, target,
-                mfx_f32(mfx_temporal_waiting.jitter_x), mfx_f32(mfx_temporal_waiting.jitter_y),
-                mfx_f32(mfx_temporal_waiting.pre_exposure),
-                mfx_f32(mfx_temporal_waiting.motion_scale_x),
-                mfx_f32(mfx_temporal_waiting.motion_scale_y), reset,
-                mfx_temporal_waiting.depth_reversed ? 1 : 0, frame);
-        if (ran) mfx_temporal_have_picture = 1;
-        return ran;
+                jitter_x, jitter_y, mfx_f32(mfx_temporal_waiting.pre_exposure),
+                scale_x, scale_y, reset, mfx_temporal_waiting.depth_reversed ? 1 : 0, frame);
+        if (!ran) return 0;
+        mfx_temporal_have_picture = 1;
+        // This arm's frame line, as the in-process one has (`MIX_METALFX_TRACE=1`):
+        // every 5 s, the sizes, the jitter and scale the scaler was told, whether
+        // the history was dropped, and how many frames the helper has answered.
+        // Without it a run cannot tell one served frame from ten thousand.
+        u64 now = now_ns();
+        u64 last = mfx_temporal_last_line_ns;
+        if (mfx_trace && (!last || now - last >= 5000000000ull)) {
+            mfx_temporal_last_line_ns = now;
+            fprintf(stderr, "mix_metal: MetalFX temporal helper frame %llu (%lux%lu -> %lux%lu, "
+                    "jitter %.3f,%.3f, motion scale %.0f,%.0f, %s depth%s, %llu answered)\n",
+                    (unsigned long long)frame, (unsigned long)hcolor.width,
+                    (unsigned long)hcolor.height, (unsigned long)target.width,
+                    (unsigned long)target.height, jitter_x, jitter_y, scale_x, scale_y,
+                    mfx_temporal_waiting.depth_reversed ? "reversed" : "forward",
+                    reset ? ", reset" : "", (unsigned long long)atomic_load(&mfx_helper_frames));
+        }
+        return 1;
     }
     int wanted = mfx_temporal_waiting_ok && mfx_temporal_waiting.frame == frame;
     mfx_temporal_waiting_ok = 0;
