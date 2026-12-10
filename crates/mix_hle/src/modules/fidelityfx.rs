@@ -722,6 +722,10 @@ extern "C" fn ffxCreateContext(
 
 #[cfg(windows)]
 extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void) -> u32 {
+    // The context is a word on the MetalFX route: nothing was allocated to free.
+    if temporal() {
+        return OK;
+    }
     // SAFETY: the title passes its context.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.destroy)(context, memory) })
@@ -730,6 +734,12 @@ extern "C" fn ffxDestroyContext(context: *mut *mut c_void, memory: *const c_void
 /// Settings (key-value pairs, debug messages) name nothing console-specific.
 #[cfg(windows)]
 extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 {
+    // MetalFX has nothing to configure: sizes and flags arrive with each
+    // dispatch, so the title's settings are read and dropped rather than
+    // answered with a failure it would take for a broken upscaler.
+    if temporal() {
+        return OK;
+    }
     // SAFETY: the title passes its context and descriptions.
     HOST.get()
         .map_or(NO_PROVIDER, |h| unsafe { (h.configure)(context, desc) })

@@ -286,6 +286,10 @@ pub(crate) struct TemporalArgs {
     pub(crate) pre_exposure: u64,
     pub(crate) reset: u64,
     pub(crate) depth_reversed: u64,
+    /// The present this belongs to. The library runs it only for that frame: one
+    /// held across a present that never showed (no drawable) would read targets
+    /// the next one is already writing.
+    pub(crate) frame: u64,
     /// 0 when the library kept no request: the frame is shown the old way, and
     /// `err` says why.
     pub(crate) ok: u64,

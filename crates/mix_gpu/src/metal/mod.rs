@@ -848,6 +848,7 @@ impl Metal {
             pre_exposure: word(upscale.pre_exposure),
             reset: u64::from(upscale.reset),
             depth_reversed: u64::from(upscale.depth_reversed),
+            frame: upscale.frame,
             ok: 0,
             err: [0; 128],
         };

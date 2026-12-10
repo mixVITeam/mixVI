@@ -1352,14 +1352,14 @@ static int mfx_temporal_waiting_ok;
 struct temporal_args {
     u64 color, depth, motion, exposure, reactive;
     u64 width, height, jitter_x, jitter_y, motion_scale_x, motion_scale_y;
-    u64 pre_exposure, reset, depth_reversed, ok;
+    u64 pre_exposure, reset, depth_reversed, frame, ok;
     char err[128];
 };
 static struct temporal_args mfx_temporal_waiting;
 static void mfx_init(void);
 static void mfx_temporal_warm(void);
 static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
-        id<MTLTexture> *present_src, id<MTLTexture> target);
+        id<MTLTexture> *present_src, id<MTLTexture> target, u64 frame);
 
 static void mfx_init(void)
 {
@@ -3437,7 +3437,7 @@ static NTSTATUS present(void *p)
         // scaler's own output, and the spatial pass below does not run over it.
         int did_temporal = 0;
         if (mfx_temporal_enabled && pipeline && commands) {
-            did_temporal = mfx_temporal_frame(&commands, &present_src, target);
+            did_temporal = mfx_temporal_frame(&commands, &present_src, target, a->frame);
         }
         if (!did_temporal && mfx_spatial_enabled && pipeline && present_src &&
             target.width >= present_src.width && target.height >= present_src.height &&
@@ -3977,10 +3977,20 @@ static void report_refused_wrap(u64 va, u64 len)
 // exactly as it drew it over the spatial scaler's output. Returns 1 when it has
 // a picture for the present (`*present_src`), 0 to leave the frame as it was.
 static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
-        id<MTLTexture> *present_src, id<MTLTexture> target)
+        id<MTLTexture> *present_src, id<MTLTexture> target, u64 frame)
 {
-    int wanted = mfx_temporal_waiting_ok;
+    int wanted = mfx_temporal_waiting_ok && mfx_temporal_waiting.frame == frame;
     mfx_temporal_waiting_ok = 0;
+    if (!wanted && mfx_temporal_waiting.frame && mfx_temporal_waiting.frame != frame) {
+        // A present that never showed (no drawable) left the request behind; it
+        // is not this frame's, and reading it now would tear along the motion.
+        static _Atomic u64 late = 0;
+        if (atomic_fetch_add(&late, 1) < 4)
+            fprintf(stderr, "mix_metal: MetalFX temporal: the upscaling for frame %llu was not "
+                    "run (present %llu); this frame is not upscaled\n",
+                    (unsigned long long)mfx_temporal_waiting.frame, (unsigned long long)frame);
+        mfx_temporal_waiting.frame = 0;
+    }
     // Nothing dispatched yet and nothing shown yet: the frame goes out as the
     // title handed it over rather than as an empty output of ours.
     if (!wanted && !mfx_temporal_out) return 0;
