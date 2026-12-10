@@ -656,6 +656,21 @@ fn temporal_upscale(dispatch: &DispatchUpscale) -> u32 {
         reset: rest.reset != 0,
         depth_reversed: depth_reversed(rest),
     };
+    // What the title actually hands over, once: the render size, the jitter, the
+    // motion-vector scale it gives, and whether it dropped its history. These are
+    // the plan's two unknowns, and the only way to read them without a picture.
+    once!(
+        info,
+        render = ?upscale.render,
+        jitter = ?upscale.jitter,
+        motion_scale = ?upscale.motion_scale,
+        pre_exposure = upscale.pre_exposure,
+        reset = upscale.reset,
+        depth_reversed = upscale.depth_reversed,
+        exposure = upscale.exposure.is_some(),
+        reactive = upscale.reactive.is_some(),
+        "FidelityFX: the title's first upscaling, as MetalFX is told it"
+    );
     match mix_gpu::external::metalfx_temporal(&upscale) {
         Ok(()) => OK,
         Err(why) => {
