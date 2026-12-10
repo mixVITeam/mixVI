@@ -97,6 +97,40 @@ impl Inflight {
     }
 }
 
+/// The class of the queue that signalled each of a fence's values: whether a
+/// `Wait` for a value crossed to the other class is a question about *that*
+/// value's `Signal`. One class per fence cannot answer it, because a title
+/// signals one fence from both queues (a per-frame fence does), and the newest
+/// `Signal` would then answer for every older value too.
+#[derive(Default)]
+pub(super) struct Signals(std::sync::Mutex<std::collections::VecDeque<(u64, u8)>>);
+
+/// How many of a fence's newest `Signal`s its classes are kept for.
+const SIGNALS: usize = 8;
+
+impl Signals {
+    /// Notes that the queue of `class` was given `value` to signal.
+    pub(super) fn note(&self, value: u64, class: u8) {
+        let mut ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        ring.push_back((value, class));
+        while ring.len() > SIGNALS {
+            ring.pop_front();
+        }
+    }
+
+    /// The class of the `Signal` a `Wait` for `value` is for: the newest one
+    /// noted at or below it, else the oldest noted, else the main queue (no
+    /// `Signal` of this fence was submitted here).
+    pub(super) fn class_at(&self, value: u64) -> u8 {
+        let ring = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        ring.iter()
+            .rev()
+            .find(|&&(at, _)| at <= value)
+            .or_else(|| ring.front())
+            .map_or(MAIN, |&(_, class)| class)
+    }
+}
+
 /// The class whose watermark says a serial of `class` has finished: with the
 /// compute queue on the one command queue every serial is the main queue's, and
 /// only its watermark is written (`asyncq::on` off). The class itself when the
@@ -311,6 +345,32 @@ mod tests {
         assert_eq!(inflight.take(MAIN), None, "the graphics queue met nothing");
         assert_eq!(inflight.take(COMPUTE), Some(MAIN), "the compute piece waits for the signaller");
         assert_eq!(inflight.take(COMPUTE), None, "taken once");
+    }
+
+    /// A fence the title signals from both queues answers each `Wait` with the
+    /// class that signalled *its* value, not with the fence's newest one.
+    #[test]
+    fn a_waits_class_is_the_one_that_signalled_its_value() {
+        let signals = Signals::default();
+        assert_eq!(signals.class_at(10), MAIN, "nothing noted: as the one command queue");
+        signals.note(10, MAIN);
+        signals.note(11, COMPUTE);
+        assert_eq!(signals.class_at(10), MAIN, "the graphics Signal the wait names");
+        assert_eq!(signals.class_at(11), COMPUTE);
+        assert_eq!(signals.class_at(12), COMPUTE, "the newest at or below it");
+        assert_eq!(signals.class_at(5), MAIN, "older than every Signal noted: the oldest");
+    }
+
+    /// Only the newest `SIGNALS` signals are kept: an older value answers with
+    /// the oldest class kept, never with one from before it.
+    #[test]
+    fn the_ring_keeps_the_newest_signals() {
+        let signals = Signals::default();
+        for value in 1..=(SIGNALS as u64 + 2) {
+            signals.note(value, if value == 1 { MAIN } else { COMPUTE });
+        }
+        assert_eq!(signals.class_at(1), COMPUTE, "the main queue's entry fell out of the ring");
+        assert_eq!(signals.class_at(100), COMPUTE);
     }
 
     /// The first `Signal` a class met is the one its next piece runs behind; a

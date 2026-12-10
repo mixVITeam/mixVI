@@ -846,7 +846,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
     let fence = |queue: usize, f: usize| {
         let value = pending_fence_value(f);
         if value > crate::fence::value(f as This) {
-            inflight.note(queue_class(queue), crate::fence::signal_queue(f as This));
+            inflight.note(queue_class(queue), crate::fence::signal_queue(f as This, value));
         }
         value
     };
@@ -1006,7 +1006,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         let pending_id = record_pending(Vec::new(), vec![(f, value)]);
         // The class of the queue the `Signal` is behind (`signal()` noted it
         // when the title asked), which is what says when it is due.
-        let queue = crate::fence::signal_queue(f as This);
+        let queue = crate::fence::signal_queue(f as This, value);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id, queue });
     };
     // Bottom-of-pipe writes come only from finished serials: test again
@@ -1613,7 +1613,7 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     crate::fence::note_submitted(fence, value);
     let mut s = state();
     note(Cut::Signals as usize);
-    crate::fence::note_signal_queue(fence, queue_class(queue as usize));
+    crate::fence::note_signal_queue(fence, value, queue_class(queue as usize));
     if s.held.holds_work(queue as usize) {
         crate::fence::keep(fence);
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
@@ -1636,7 +1636,7 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     // commit order is what orders it. Where an in-flight Signal meets it the
     // CPU did not even wait for the signaller, so nothing but that order did
     // (`pending_fence_value`, below).
-    let signaller = crate::fence::signal_queue(fence);
+    let signaller = crate::fence::signal_queue(fence, value);
     if asyncq::crosses(signaller, class) {
         asyncq::note(signaller, asyncq::Count::FenceCross);
         if pending_fence_value(fence as usize) >= value {
