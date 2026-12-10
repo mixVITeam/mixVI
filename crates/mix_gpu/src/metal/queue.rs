@@ -2105,6 +2105,11 @@ fn workers() {
                         // itself, as `SubmitJob::Uploads` does.
                         if parallel && !stream.is_empty() && let Some((cb_handle, serial)) = m.begin_submit() {
                             BUFFERS.fetch_add(1, Ordering::Relaxed);
+                            // The detile's copies are the port's own writes
+                            // into the title's textures: a piece on another
+                            // command queue must wait for them
+                            // (`MIX_METAL_ASYNC_QUEUE=1`, [`edge_for`]).
+                            UPLOADS_SERIAL.store(serial, Ordering::Release);
                             {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 c.last = c.last.max(serial);
@@ -2130,6 +2135,8 @@ fn workers() {
                             match res {
                                 Some(Ok(serial)) => {
                                     BUFFERS.fetch_add(1, Ordering::Relaxed);
+                                    // As above: the detile's copies.
+                                    UPLOADS_SERIAL.store(serial, Ordering::Release);
                                     c.last = c.last.max(serial);
                                     owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
                                     OWING.notify_one();
