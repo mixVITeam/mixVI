@@ -77,6 +77,11 @@ pub(crate) fn metal() -> Option<&'static Metal> {
 /// Words the library writes: the last serial the GPU finished, and how many
 /// command buffers ended in an error.
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
+/// mac: the last serial the title's compute queue finished, when it runs on a
+/// command queue of its own (`MIX_METAL_ASYNC_QUEUE=1`, [`crate::asyncq`]): its
+/// serials are drawn from the same counter, so neither watermark implies the
+/// other.
+static COMPLETED_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
@@ -131,6 +136,7 @@ fn make() -> Result<Metal, String> {
         abi: bridge::ABI,
         ok: 0,
         completion: COMPLETED.as_ptr() as u64,
+        completion_compute: COMPLETED_COMPUTE.as_ptr() as u64,
         errors: ERRORS.as_ptr() as u64,
         gpu_ns: GPU_NS.as_ptr() as u64,
         gap_ns: if crate::waitstats::on() { GPU_GAP_NS.as_ptr() as u64 } else { 0 },
@@ -500,13 +506,13 @@ impl Metal {
     /// word where decoding stopped. `queue` is the class of the title queue
     /// the work came from ([`asyncq`]).
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
-        self.submit_on(stream, asyncq::MAIN)
+        self.submit_on(stream, asyncq::MAIN, asyncq::NO_EDGE)
     }
 
     /// [`Metal::submit`] of `queue`'s work (the class of the title queue it
     /// came from, [`asyncq`]): what `MIX_METAL_ASYNC_QUEUE=1` may give a
     /// command queue of its own.
-    pub(crate) fn submit_on(&self, stream: &mut Stream, queue: u8) -> Result<u64, u64> {
+    pub(crate) fn submit_on(&self, stream: &mut Stream, queue: u8, wait: (u8, u64)) -> Result<u64, u64> {
         let words = stream.sealed();
         // Which encoders this buffer may start without waiting for the one
         // before them (`MIX_METAL_ENCODER_FENCES=deps`, `crate::encfence`).
@@ -515,6 +521,8 @@ impl Metal {
             stream: words.as_ptr() as u64,
             words: words.len() as u64,
             queue: u64::from(queue),
+            wait_queue: u64::from(wait.0),
+            wait_serial: wait.1,
             ..Default::default()
         };
         // SAFETY: the entry's struct; the stream and its argument bytes
@@ -526,11 +534,13 @@ impl Metal {
     /// [`Metal::submit`] of a stream sealed already ([`Stream::sealed`]),
     /// which nothing recorded into since. `queue` is the class of the title
     /// queue it came from.
-    pub(crate) fn submit_words(&self, words: &[u64], queue: u8) -> Result<u64, u64> {
+    pub(crate) fn submit_words(&self, words: &[u64], queue: u8, wait: (u8, u64)) -> Result<u64, u64> {
         let mut a = SubmitArgs {
             stream: words.as_ptr() as u64,
             words: words.len() as u64,
             queue: u64::from(queue),
+            wait_queue: u64::from(wait.0),
+            wait_serial: wait.1,
             ..Default::default()
         };
         // SAFETY: the entry's struct; the words and the argument bytes they
@@ -543,12 +553,17 @@ impl Metal {
     /// (`[cb enqueue]` + `++last_serial`) for parallel lock-free encoding via
     /// [`Metal::submit_words_enqueued`].
     pub(crate) fn begin_submit(&self) -> Option<(u64, u64)> {
-        self.begin_submit_on(asyncq::MAIN)
+        self.begin_submit_on(asyncq::MAIN, asyncq::NO_EDGE)
     }
 
     /// [`Metal::begin_submit`] of `queue`'s work ([`Metal::submit_on`]).
-    pub(crate) fn begin_submit_on(&self, queue: u8) -> Option<(u64, u64)> {
-        let mut a = bridge::BeginSubmitArgs { queue: u64::from(queue), ..Default::default() };
+    pub(crate) fn begin_submit_on(&self, queue: u8, wait: (u8, u64)) -> Option<(u64, u64)> {
+        let mut a = bridge::BeginSubmitArgs {
+            queue: u64::from(queue),
+            wait_queue: u64::from(wait.0),
+            wait_serial: wait.1,
+            ..Default::default()
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::BeginSubmit, &mut a) };
         (a.ok != 0 && a.handle != 0).then_some((a.handle, a.serial))
@@ -557,7 +572,7 @@ impl Metal {
     /// Encodes `words` into a pre-enqueued command buffer from
     /// [`Metal::begin_submit`] without holding `submit_lock`, and commits it.
     pub(crate) fn submit_words_enqueued(&self, words: &[u64], cb_handle: u64, serial: u64) -> Result<u64, u64> {
-        self.submit_words_enqueued_on(words, cb_handle, serial, asyncq::MAIN)
+        self.submit_words_enqueued_on(words, cb_handle, serial, asyncq::MAIN, asyncq::NO_EDGE)
     }
 
     /// [`Metal::submit_words_enqueued`] of `queue`'s work
@@ -568,6 +583,7 @@ impl Metal {
         cb_handle: u64,
         serial: u64,
         queue: u8,
+        wait: (u8, u64),
     ) -> Result<u64, u64> {
         let mut a = SubmitArgs {
             stream: words.as_ptr() as u64,
@@ -575,6 +591,8 @@ impl Metal {
             serial,
             cb_handle,
             queue: u64::from(queue),
+            wait_queue: u64::from(wait.0),
+            wait_serial: wait.1,
             ..Default::default()
         };
         // SAFETY: the words and the argument bytes they point at outlive the call;
@@ -588,6 +606,14 @@ impl Metal {
         COMPLETED.load(Ordering::Acquire)
     }
 
+    /// What each class of the title's queue finished, by [`crate::asyncq`]'s
+    /// classes: the main queue's watermark, then the compute queue's. With the
+    /// compute queue on the one command queue both are the same serial
+    /// ([`asyncq::settled`]).
+    pub(crate) fn finished(&self) -> [u64; crate::asyncq::CLASSES] {
+        [COMPLETED.load(Ordering::Acquire), COMPLETED_COMPUTE.load(Ordering::Acquire)]
+    }
+
     /// Command buffers that ended in an error so far.
     pub(crate) fn errors(&self) -> u64 {
         ERRORS.load(Ordering::Relaxed)
@@ -596,7 +622,18 @@ impl Metal {
     /// Waits until the GPU has finished `serial` or `timeout` passed; the
     /// last serial finished.
     pub(crate) fn wait(&self, serial: u64, timeout: Duration) -> u64 {
-        let mut a = WaitArgs { serial, timeout_ms: timeout.as_millis() as u64, done: 0 };
+        self.wait_on(serial, asyncq::MAIN, timeout)
+    }
+
+    /// [`Metal::wait`] of a serial committed to `queue`'s class: each class has
+    /// its own completion event (`crate::asyncq`).
+    pub(crate) fn wait_on(&self, serial: u64, queue: u8, timeout: Duration) -> u64 {
+        let mut a = WaitArgs {
+            serial,
+            timeout_ms: timeout.as_millis() as u64,
+            done: 0,
+            queue: u64::from(queue),
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Wait, &mut a) };
         a.done

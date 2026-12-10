@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 28;
+pub(crate) const ABI: u64 = 29;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -167,6 +167,11 @@ pub(crate) struct InitArgs {
     /// PE words the library writes: the last serial finished, and the count
     /// of command buffers that ended in an error.
     pub(crate) completion: u64,
+    /// mac: the last serial the *compute* queue finished, when it has one of
+    /// its own (`MIX_METAL_ASYNC_QUEUE=1`, `crate::asyncq`). Serial numbers stay
+    /// global, so each class has a watermark of its own and neither implies the
+    /// other.
+    pub(crate) completion_compute: u64,
     pub(crate) errors: u64,
     /// A PE word the library adds each command buffer's GPU time to (ns).
     pub(crate) gpu_ns: u64,
@@ -380,17 +385,25 @@ pub(crate) struct SubmitArgs {
     pub(crate) bad: u64,
     pub(crate) cb_handle: u64,
     /// The class of the title queue this submission came from
-    /// (`crate::metal::asyncq`): the library counts it, and with
+    /// (`crate::asyncq`): the library counts it, and with
     /// `MIX_METAL_ASYNC_QUEUE=1` gives it a command queue of its own.
     pub(crate) queue: u64,
+    /// The one dependency the port states itself, because its readiness came
+    /// from work still in the air: a submission of `wait_queue`'s class that
+    /// must finish first. `wait_serial` 0 means none (serials start at 1).
+    pub(crate) wait_queue: u64,
+    pub(crate) wait_serial: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct BeginSubmitArgs {
     /// The class of the title queue this submission comes from
-    /// (`crate::metal::asyncq`).
+    /// (`crate::asyncq`), and the dependency it states
+    /// ([`SubmitArgs::wait_queue`]).
     pub(crate) queue: u64,
+    pub(crate) wait_queue: u64,
+    pub(crate) wait_serial: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) serial: u64,
@@ -402,6 +415,9 @@ pub(crate) struct WaitArgs {
     pub(crate) serial: u64,
     pub(crate) timeout_ms: u64,
     pub(crate) done: u64,
+    /// The class of the title queue the serial was committed to: only that
+    /// class's completion event carries it.
+    pub(crate) queue: u64,
 }
 
 /// `MTLTextureType`, `MTLPixelFormat`, `MTLTextureUsage` and `MTLStorageMode`

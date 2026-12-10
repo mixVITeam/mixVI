@@ -80,6 +80,42 @@ static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLSharedEvent> event;
 static id<MTLEvent> chain_event;
+
+// The classes of the title's queue a submission names
+// (`crates/mix_gpu/src/metal/asyncq.rs`): the main queue, which is the
+// graphics queue and everything else the title submits to, and the compute
+// queue, whose work `MIX_METAL_ASYNC_QUEUE=1` gives a command queue of its own.
+enum { MQ_MAIN = 0, MQ_COMPUTE = 1, MQ_CLASSES = 2 };
+
+// The class of one submission, and the only two there are.
+static int mq_class(u64 queue) { return queue == MQ_COMPUTE ? MQ_COMPUTE : MQ_MAIN; }
+
+// `MIX_METAL_ASYNC_QUEUE=1`: the title's compute queue (class `MQ_COMPUTE`)
+// gets a command queue of its own, `cqueue`, with its own in-order chain and
+// its own completion event, so its work runs while the main queue's drains.
+// The serial counter stays global (submission order), so each class's event
+// values are an increasing subsequence of it: monotonic per event, which is
+// what MTLSharedEvent requires. `class_serial[]` is the last serial committed
+// to each class, and the only thing a command buffer waits for on its own
+// queue. Off by default; without it `cqueue` is nil and every buffer goes to
+// `queue`, as before.
+static id<MTLCommandQueue> cqueue;
+static id<MTLSharedEvent> cchain_event;
+static id<MTLSharedEvent> cevent;
+static u64 class_serial[MQ_CLASSES];
+static int async_queue = -1;
+static int async_queue_on(void);
+
+// The chain event and the completion event of a class of the title's queue.
+static id<MTLEvent> class_chain(int c) { return c == MQ_COMPUTE ? (id<MTLEvent>)cchain_event : chain_event; }
+static id<MTLSharedEvent> class_done(int c) { return c == MQ_COMPUTE ? cevent : event; }
+
+// The class of one submission, as the queues in hand can carry it: the compute
+// queue's own only when `MIX_METAL_ASYNC_QUEUE=1` made it a command queue, else
+// the main queue's (which is what every submission was before the switch).
+static int submit_class(u64 queue) {
+    return (cqueue && queue == MQ_COMPUTE) ? MQ_COMPUTE : MQ_MAIN;
+}
 // Opt-in shader converter trials for GPU cost (off by default): leave out
 // bounds checks (`MIX_METAL_IR_NO_BOUNDS=1`), globally coherent views
 // (`MIX_METAL_IR_NOT_COHERENT=1`) or loop yields
@@ -635,6 +671,8 @@ static u64 last_serial;
 // PE memory: the last serial the GPU finished, and how many command buffers
 // ended in an error.
 static _Atomic u64 *completion_word;
+/// The compute queue's completion watermark (`init_args::completion_compute`).
+static _Atomic u64 *completion2_word;
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
@@ -687,14 +725,6 @@ static u64 now_ns(void)
 // Opt-in GPU stream profiler (`MIX_METAL_STATS=1`): summarizes per-frame
 // Metal encoder/draw/dispatch/barrier/residency counts every ~5 s on stderr.
 static int metal_stats = -1;
-// The classes of the title's queue a submission names
-// (`crates/mix_gpu/src/metal/asyncq.rs`): the main queue, and the compute
-// queue, whose work `MIX_METAL_ASYNC_QUEUE=1` gives a command queue of its own.
-enum { MQ_MAIN = 0, MQ_COMPUTE = 1, MQ_CLASSES = 2 };
-
-// The class of one submission, and the only two there are.
-static int mq_class(u64 queue) { return queue == MQ_COMPUTE ? MQ_COMPUTE : MQ_MAIN; }
-
 struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
     u64 compute_enc, render_enc, blit_enc;
@@ -764,6 +794,35 @@ enum {
     BARRIER_FORCE_BATCH = 4,
     BARRIER_EVERY = 8,
 };
+// `MIX_METAL_ASYNC_QUEUE=1`: the title's compute queue (class `MQ_COMPUTE`)
+// runs on a command queue of its own (`cqueue`), so its dispatches fill the
+// main queue's drains instead of waiting behind them. Read once, like the
+// localizer. Off by default: without it every submission goes to `queue` in
+// commit order, as it always has.
+static int async_queue_on(void)
+{
+    if (async_queue < 0) {
+        const char *v = getenv("MIX_METAL_ASYNC_QUEUE");
+        async_queue = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (async_queue) {
+            fprintf(stderr, "mix_metal: MIX_METAL_ASYNC_QUEUE=1: the title's compute queue runs on a command "
+                            "queue of its own, ordered against the main queue by MTLSharedEvent; stats/frame "
+                            "q(g: ...) q(c: ...) says what each carries\n");
+        }
+    }
+    return async_queue;
+}
+
+// The serial every class has finished: a ring slot whose serial is at or below
+// it is free whichever queue ran it (`MIX_METAL_ASYNC_QUEUE=1`).
+static u64 settled_serial(void)
+{
+    u64 main_done = event ? event.signaledValue : 0;
+    if (!cqueue || !cevent) return main_done;
+    u64 c_done = cevent.signaledValue;
+    return main_done < c_done ? main_done : c_done;
+}
+
 static int barrier_mode_get(void)
 {
     static _Atomic int mode = -1;
@@ -1447,7 +1506,7 @@ static void discord_rpc_stop(void);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns,
+struct init_args { u64 abi, ok, completion, completion_compute, errors, gpu_ns,
     gap_ns, gaps, late_ns, late_count, busy_delay_ns, busy_delay_count,
     intervals, interval_count, interval_slots,
     max_buffer, working_set, unified, max_samplers, physical_memory, pass_stats;
@@ -1484,6 +1543,17 @@ static NTSTATUS init(void *p)
             event = [device newSharedEvent];
             chain_event = [device newEvent];
             fence = [device newFence];
+            // `MIX_METAL_ASYNC_QUEUE=1`: a second command queue for the
+            // title's compute queue, with a chain and a completion event of
+            // its own. Nothing is given to it that the main queue's own order
+            // used to order, so the port hands it its dependencies explicitly
+            // (`submit_args::wait_queue` and `wait_serial`).
+            if (async_queue_on()) {
+                cqueue = [device newCommandQueueWithMaxCommandBufferCount:256];
+                cchain_event = [device newSharedEvent];
+                cevent = [device newSharedEvent];
+                if (cqueue) cqueue.label = @"title compute queue";
+            }
             for (int s = 0; s < RES_SHARDS; s++) {
                 MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
                 rd.label = [NSString stringWithFormat:@"mix-%d", s];
@@ -1493,6 +1563,10 @@ static NTSTATUS init(void *p)
                 if (res_shards[s]) {
                     [res_shards[s] requestResidency];
                     [queue addResidencySet:res_shards[s]];
+                    // Residency is per queue: the compute queue must hold every
+                    // shard too, or its work faults on an allocation the main
+                    // queue's set is keeping resident.
+                    if (cqueue) [cqueue addResidencySet:res_shards[s]];
                 }
             }
             init_cache();
@@ -1508,6 +1582,7 @@ static NTSTATUS init(void *p)
             return 0;
         }
         completion_word = (_Atomic u64 *)(uintptr_t)a->completion;
+        completion2_word = (_Atomic u64 *)(uintptr_t)a->completion_compute;
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
         gpu_word = (_Atomic u64 *)(uintptr_t)a->gpu_ns;
         // 0: the caller does not ask for the gaps between command buffers.
@@ -3315,7 +3390,16 @@ static NTSTATUS present(void *p)
         if (commands) {
             [commands enqueue];
             pserial = ++last_serial;
-            if (pserial > 1) [commands encodeWaitForEvent:chain_event value:pserial - 1];
+            // After every submission accepted before it, on either queue: the
+            // drawable is reused from frame to frame, and with
+            // `MIX_METAL_ASYNC_QUEUE=1` the compute queue's work is not behind
+            // this buffer in any order of its own.
+            u64 prev_main = class_serial[MQ_MAIN];
+            if (prev_main) [commands encodeWaitForEvent:class_chain(MQ_MAIN) value:prev_main];
+            if (cqueue && class_serial[MQ_COMPUTE]) {
+                [commands encodeWaitForEvent:class_chain(MQ_COMPUTE) value:class_serial[MQ_COMPUTE]];
+            }
+            class_serial[MQ_MAIN] = pserial;
         }
         if (labels_enabled()) commands.label = @"present";
         id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
@@ -3701,8 +3785,8 @@ static NTSTATUS present(void *p)
             }
         }];
         if (pserial) {
-            [commands encodeSignalEvent:chain_event value:pserial];
-            [commands encodeSignalEvent:event value:pserial];
+            [commands encodeSignalEvent:class_chain(MQ_MAIN) value:pserial];
+            [commands encodeSignalEvent:class_done(MQ_MAIN) value:pserial];
         }
         if (drawable) [commands presentDrawable:drawable];
         [commands commit];
@@ -5696,8 +5780,12 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // (crates/mix_gpu/src/metal/asyncq.rs): 0 the main queue, 1 the compute queue.
 // Counted under `MIX_METAL_STATS=1`; with `MIX_METAL_ASYNC_QUEUE=1` class 1
 // gets a command queue of its own.
-struct submit_args { u64 stream, words, ok, serial, bad, cb_handle, queue; };
-struct begin_submit_args { u64 queue, ok, handle, serial; };
+// `wait_queue` and `wait_serial` are the one dependency a submission states
+// itself: a command buffer on the other class's serial, which the port decided
+// this work needs because its readiness came from work still in the air
+// (`crates/mix_gpu/src/metal/queue.rs`). 0 means none (serials start at 1).
+struct submit_args { u64 stream, words, ok, serial, bad, cb_handle, queue, wait_queue, wait_serial; };
+struct begin_submit_args { u64 queue, wait_queue, wait_serial, ok, handle, serial; };
 
 static NTSTATUS begin_submit(void *p)
 {
@@ -5705,15 +5793,25 @@ static NTSTATUS begin_submit(void *p)
     @autoreleasepool {
         if (!queue) return 0;
         pthread_mutex_lock(&submit_lock);
+        // `MIX_METAL_ASYNC_QUEUE=1`: the title's compute queue gets its own
+        // command queue, so it waits for its own class's last serial only (and
+        // for any dependency the port stated), not for everything before it.
+        int cls = submit_class(a->queue);
+        id<MTLCommandQueue> q = cls == MQ_COMPUTE ? cqueue : queue;
         u64 serial = ++last_serial;
-        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = [q commandBufferWithUnretainedReferences];
         if (!cb) {
             --last_serial;
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
         [cb enqueue];
-        if (serial > 1) [cb encodeWaitForEvent:chain_event value:serial - 1];
+        if (a->wait_serial) {
+            [cb encodeWaitForEvent:class_done(submit_class(a->wait_queue)) value:a->wait_serial];
+        }
+        u64 prev = class_serial[cls];
+        if (prev) [cb encodeWaitForEvent:class_chain(cls) value:prev];
+        class_serial[cls] = serial;
         pthread_mutex_unlock(&submit_lock);
         a->handle = hand_out(cb);
         a->serial = serial;
@@ -5828,14 +5926,30 @@ static NTSTATUS submit(void *p)
             : nil;
         pthread_mutex_lock(&submit_lock);
         u64 ts1 = st_on ? now_ns() : 0;
+        // The class of the title's queue, which picks the command queue (with
+        // `MIX_METAL_ASYNC_QUEUE=1`) and the events that order it.
+        int cls = submit_class(a->queue);
+        id<MTLCommandQueue> cb_queue = cls == MQ_COMPUTE ? cqueue : queue;
         u64 serial = 0;
         if (commands) {
             serial = a->serial;
         } else {
             serial = ++last_serial;
-            commands = [queue commandBufferWithUnretainedReferences];
+            commands = [cb_queue commandBufferWithUnretainedReferences];
             [commands enqueue];
-            if (serial > 1) [commands encodeWaitForEvent:chain_event value:serial - 1];
+            // The dependency the port stated: a command buffer of the other
+            // class this work needs finished first. Serials are global and
+            // each class's completion event carries its own subsequence, so
+            // this is the one value that event will reach.
+            if (a->wait_serial) {
+                [commands encodeWaitForEvent:class_done(submit_class(a->wait_queue)) value:a->wait_serial];
+            }
+            // In order within the class: wait for what was committed to this
+            // queue before, not for the serial before this one, which may
+            // belong to the other queue.
+            u64 prev = class_serial[cls];
+            if (prev) [commands encodeWaitForEvent:class_chain(cls) value:prev];
+            class_serial[cls] = serial;
         }
         if (labels_enabled()) commands.label = [NSString stringWithFormat:@"cb#%llu", serial];
         id<MTLBuffer> scratch = nil;
@@ -5843,7 +5957,7 @@ static NTSTATUS submit(void *p)
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
         u64 last_mesh_offset = 0, last_mesh_records = 0;
         u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes || (scratch_live && (serial & 15) == 0))
-            ? event.signaledValue : 0;
+            ? settled_serial() : 0;
         if (done_serial) scratch_trim(last_serial, done_serial);
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
             ? acquire_scratch(rect_ring_buf, rect_ring_serial, RECT_SLOTS, rect_scratch_bytes, done_serial, 0, &rect_slot)
@@ -7295,8 +7409,8 @@ static NTSTATUS submit(void *p)
 #undef PT_NOTE
         if (!ok) {
             a->bad = at;
-            [commands encodeSignalEvent:chain_event value:serial];
-            [commands encodeSignalEvent:event value:serial];
+            [commands encodeSignalEvent:class_chain(cls) value:serial];
+            [commands encodeSignalEvent:class_done(cls) value:serial];
             [commands commit];
             if (pt_buf) { pt_give(pt_buf); free(pt_at); free(pt_ns); free(pt_pk); free(pt_pc); }
             return 0;
@@ -7357,8 +7471,8 @@ static NTSTATUS submit(void *p)
             gstats.q_renc[mq] += st_renc;
             gstats.q_benc[mq] += st_benc;
         }
-        [commands encodeSignalEvent:chain_event value:serial];
-        [commands encodeSignalEvent:event value:serial];
+        [commands encodeSignalEvent:class_chain(cls) value:serial];
+        [commands encodeSignalEvent:class_done(cls) value:serial];
         // When this command buffer is handed to the GPU, in the same clock
         // `GPUStartTime`/`GPUEndTime` read (both are `mach_absolute_time`
         // based), written as the commit returns: what the completion handler
@@ -7409,9 +7523,12 @@ static NTSTATUS submit(void *p)
                 }
                 while (ran < end && !atomic_compare_exchange_weak(&last_gpu_end, &ran, end)) {}
             }
-            if (!completion_word) return;
-            u64 seen = atomic_load(completion_word);
-            while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
+            // Each class has a watermark of its own: the compute queue's
+            // serials are not behind the main queue's (`MIX_METAL_ASYNC_QUEUE`).
+            _Atomic u64 *done_word = (cls == MQ_COMPUTE && completion2_word) ? completion2_word : completion_word;
+            if (!done_word) return;
+            u64 seen = atomic_load(done_word);
+            while (seen < serial && !atomic_compare_exchange_weak(done_word, &seen, serial)) {}
         }];
         // Stamped before the commit, so the handler above never reads 0 and a
         // buffer that finishes at once still has a commit time.
@@ -7454,13 +7571,17 @@ static NTSTATUS submit(void *p)
 
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
 // `done` is the last serial finished.
-struct wait_args { u64 serial, timeout_ms, done; };
+struct wait_args { u64 serial, timeout_ms, done, queue; };
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
-        [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
-        a->done = event.signaledValue;
+        // A serial belongs to the class whose queue it was committed to, and
+        // only that class's completion event carries it.
+        id<MTLSharedEvent> done = class_done(submit_class(a->queue));
+        if (!done) done = event;
+        [done waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        a->done = done.signaledValue;
     }
     return 0;
 }
@@ -7889,7 +8010,7 @@ static NTSTATUS resident_call(void *p)
         // trim and read their sizes under it too, before the residency lock
         // (which a submission takes while it holds that one).
         pthread_mutex_lock(&submit_lock);
-        scratch_trim(last_serial, event.signaledValue);
+        scratch_trim(last_serial, settled_serial());
         u64 scratch_bytes = scratch_ring_bytes();
         pthread_mutex_unlock(&submit_lock);
         // The heap pools have their own locks, and pruning takes the

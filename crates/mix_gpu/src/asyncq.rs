@@ -19,6 +19,7 @@
 //! candidate for a queue of its own.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 /// The title's graphics queue, and every queue that is not `kind` 2.
 pub(super) const MAIN: u8 = 0;
@@ -31,6 +32,57 @@ pub(super) const CLASSES: usize = 2;
 /// 3 copy; a console queue's type comes from its description).
 pub(super) fn class(kind: u32) -> u8 {
     if kind == 2 { COMPUTE } else { MAIN }
+}
+
+/// No cross-queue dependency: `submit_args::wait_serial` 0, serials starting
+/// at 1.
+pub(super) const NO_EDGE: (u8, u64) = (MAIN, 0);
+
+/// Whether the title's compute queue runs on a command queue of its own
+/// (`MIX_METAL_ASYNC_QUEUE=1`; read once). Off, every submission goes to the
+/// one command queue in commit order.
+pub(super) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MIX_METAL_ASYNC_QUEUE").is_ok_and(|v| !v.is_empty() && v.trim() != "0");
+        if on {
+            tracing::info!(
+                "MIX_METAL_ASYNC_QUEUE=1: the title's compute queue runs on a command queue of its own, \
+                 ordered against the main queue by MTLSharedEvent"
+            );
+        }
+        on
+    })
+}
+
+/// The one dependency a submission on `waiter`'s class must state, because its
+/// readiness came from `signaller`'s work still in the air: `(signaller,
+/// serial)` to wait for, else [`NO_EDGE`]. Work of the same class needs
+/// nothing: that class's chain orders it.
+pub(super) fn edge(signaller: u8, waiter: u8, serial: u64) -> (u8, u64) {
+    if serial == 0 || !crosses(signaller, waiter) {
+        NO_EDGE
+    } else {
+        (signaller, serial)
+    }
+}
+
+/// Whether `serial`, committed to `class`, has finished, given what each class
+/// has finished. A serial's own class is the only one that can say.
+pub(super) fn finished_at(finished: [u64; CLASSES], class: u8, serial: u64) -> bool {
+    finished
+        .get(usize::from(class))
+        .is_some_and(|&at| at >= serial)
+}
+
+/// The highest serial every class has finished: work at or below it is done
+/// whichever queue ran it. With the compute queue sharing the one command queue
+/// the main queue's watermark is that serial, so this is one number again.
+pub(super) fn settled(finished: [u64; CLASSES]) -> u64 {
+    if !on() {
+        return finished[usize::from(MAIN)];
+    }
+    finished.iter().copied().min().unwrap_or(0)
 }
 
 /// What is counted per class, since the last report.
@@ -150,6 +202,40 @@ mod tests {
         assert!(crosses(COMPUTE, MAIN));
         assert!(crosses(MAIN, COMPUTE));
         assert!(!crosses(COMPUTE, COMPUTE));
+    }
+
+    /// Only a dependency that crosses classes is stated, and only for a serial
+    /// that exists.
+    #[test]
+    fn only_a_crossing_dependency_is_stated() {
+        assert_eq!(edge(MAIN, COMPUTE, 7), (MAIN, 7));
+        assert_eq!(edge(COMPUTE, MAIN, 9), (COMPUTE, 9));
+        assert_eq!(edge(MAIN, MAIN, 7), NO_EDGE, "the class's own chain orders it");
+        assert_eq!(edge(COMPUTE, COMPUTE, 7), NO_EDGE);
+        assert_eq!(edge(MAIN, COMPUTE, 0), NO_EDGE, "no serial, no dependency");
+    }
+
+    /// A serial has finished only when its own class has passed it: the other
+    /// class's watermark says nothing about it.
+    #[test]
+    fn a_serial_finishes_on_its_own_class_only() {
+        let finished = [9, 4];
+        assert!(finished_at(finished, MAIN, 9));
+        assert!(finished_at(finished, MAIN, 4));
+        assert!(!finished_at(finished, MAIN, 10));
+        assert!(finished_at(finished, COMPUTE, 4));
+        assert!(!finished_at(finished, COMPUTE, 5), "the main queue's 9 does not carry it");
+        assert!(!finished_at(finished, COMPUTE, 9));
+    }
+
+    /// What both classes have finished: the lower of the two, so reuse of a
+    /// ring slot is judged by the slower queue.
+    #[test]
+    fn settled_is_what_every_class_finished() {
+        assert!(!on(), "the tests run without MIX_METAL_ASYNC_QUEUE");
+        assert_eq!(settled([9, 4]), 9, "one command queue: the main queue's watermark");
+        assert_eq!(settled([4, 9]), 4);
+        assert_eq!(settled([0, 9]), 0);
     }
 
     /// A count lands on its own class only, and clearing empties every row.

@@ -5720,7 +5720,7 @@ mod tests {
         assert!(r.copy_region(&CopyLocation::placed(rows[1], footprint), [0; 3], &CopyLocation::whole(c), None));
         r.close();
         for segment in &r.done {
-            let serial = m.submit_words(segment.stream.words(), crate::asyncq::MAIN).expect("the stream decodes");
+            let serial = m.submit_words(segment.stream.words(), crate::asyncq::MAIN, crate::asyncq::NO_EDGE).expect("the stream decodes");
             assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
         }
         assert_eq!(m.errors(), 0, "a command buffer ended in an error");

@@ -29,6 +29,11 @@ use crate::stall_watch::{self, Site};
 #[derive(Default)]
 struct Owed {
     serial: u64,
+    /// The class of the title queue the work came from ([`asyncq`]): only that
+    /// class's watermark can say this serial has finished. Everything that is
+    /// not a batch (a `Signal` behind work, the uploads) is main queue work
+    /// unless it says otherwise.
+    queue: u8,
     writes: Vec<(u64, Written, usize)>,
     signals: Vec<(usize, u64)>,
     /// IDs in [`PENDING`] cleared once `pay` has written `writes` and `signals`.
@@ -100,7 +105,8 @@ fn pending_leaves_check(wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
 }
 
 fn pending_fence_value(f: usize) -> u64 {
-    let mut v = crate::fence::value(f as This);
+    let paid = crate::fence::value(f as This);
+    let mut v = paid;
     let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     for e in p.entries.iter() {
         for &(pf, pv) in &e.signals {
@@ -109,6 +115,7 @@ fn pending_fence_value(f: usize) -> u64 {
             }
         }
     }
+    drop(p);
     v
 }
 
@@ -131,6 +138,9 @@ enum SubmitJob {
         /// ([`asyncq`]): counted, and with `MIX_METAL_ASYNC_QUEUE=1` given a
         /// command queue of its own.
         queue: u8,
+        /// The one dependency the piece states on the GPU, because its
+        /// readiness came from work still in the air ([`edge_for`]).
+        wait: (u8, u64),
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
         /// Boxed: an `Owed` is 280 bytes, and the queue holds one enum per
@@ -158,6 +168,9 @@ enum SubmitJob {
         fence: usize,
         value: u64,
         pending_id: u64,
+        /// The class of the title queue the `Signal` is behind ([`asyncq`]): a
+        /// serial of it is only finished when that class says so.
+        queue: u8,
     },
     Present {
         frame: u64,
@@ -267,20 +280,31 @@ struct CompletionState {
 }
 
 impl CompletionState {
-    fn take_ready(&mut self, done: u64, ordered: bool) -> Vec<Owed> {
+    /// Removes what has finished, in commit order. A serial's own class is what
+    /// says it finished (`MIX_METAL_ASYNC_QUEUE=1`: the compute queue's serials
+    /// are not behind the main queue's), and the head that is not finished
+    /// holds everything behind it, as one command queue always did.
+    fn take_ready(&mut self, finished: [u64; asyncq::CLASSES], ordered: bool) -> Vec<Owed> {
         if ordered && self.paying {
             return Vec::new();
         }
         let mut ready = Vec::new();
-        while self.owed.front().is_some_and(|(serial, _)| *serial <= done) {
+        loop {
+            let pay = self
+                .owed
+                .front()
+                .is_some_and(|(serial, owed)| asyncq::finished_at(finished, owed.queue, *serial));
+            if !pay {
+                break;
+            }
             ready.push(self.owed.pop_front().unwrap().1);
         }
         self.paying = ordered && !ready.is_empty();
         ready
     }
 
-    fn take_immediate(&mut self, completed: u64, ordered: bool) -> bool {
-        if self.paying || !can_pay_immediately(&self.owed, completed, self.last) {
+    fn take_immediate(&mut self, finished: [u64; asyncq::CLASSES], ordered: bool) -> bool {
+        if self.paying || !can_pay_immediately(&self.owed, finished, self.last) {
             return false;
         }
         self.paying = ordered;
@@ -592,11 +616,58 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
 
+/// `MIX_METAL_ASYNC_QUEUE=1`: the highest serial committed to each class of the
+/// title's queue. A piece that ran on work still in the air is ordered behind
+/// the last serial its signaller's class committed, which every serial at or
+/// below it covers ([`asyncq::edge`]).
+static LAST_SERIAL: [AtomicU64; asyncq::CLASSES] = [const { AtomicU64::new(0) }; asyncq::CLASSES];
+
+/// The serial of the last uploads or detile command buffer committed: the
+/// port's own writes into the title's textures, which a piece on another
+/// command queue would otherwise overtake.
+static UPLOADS_SERIAL: AtomicU64 = AtomicU64::new(0);
+
 /// The class of the title queue `queue` ([`asyncq`]), `queue` being a COM
 /// queue object as [`Held`] keys its work: the compute queue's own class, else
 /// the main queue's.
 fn queue_class(queue: usize) -> u8 {
     asyncq::class(crate::queue::kind(queue))
+}
+
+/// `MIX_METAL_ASYNC_QUEUE=1`: the dependency a piece of `waiter`'s class must
+/// state on the GPU, `from` naming the class of a fence `Signal` its readiness
+/// took from work still in the air. Two things cross the port's own ordering:
+///
+/// - that `Signal`: the CPU let the piece run without the signaller
+///   completing, so with one command queue only the commit order ordered the
+///   two, and a second queue needs an event. Which serial: the last one
+///   committed to the signaller's class, which covers the `Signal` because it
+///   was committed before the CPU saw it;
+/// - the port's own uploads and detiles (main queue work): a piece on another
+///   class must not read a texture before the copies that made it.
+///
+/// Nothing when the switch is off, or when the waiter is the class that
+/// signalled: its own chain orders that.
+fn edge_for(waiter: u8, from: Option<u8>) -> (u8, u64) {
+    if !asyncq::on() {
+        return asyncq::NO_EDGE;
+    }
+    let mut edge = asyncq::NO_EDGE;
+    if let Some(signaller) = from {
+        let serial = LAST_SERIAL[usize::from(signaller)].load(Ordering::Acquire);
+        edge = asyncq::edge(signaller, waiter, serial);
+    }
+    if waiter != asyncq::MAIN {
+        let uploads = UPLOADS_SERIAL.load(Ordering::Acquire);
+        let finished = super::metal().map_or(0, |m| m.finished()[usize::from(asyncq::MAIN)]);
+        if uploads != 0 && finished < uploads {
+            let e = asyncq::edge(asyncq::MAIN, waiter, uploads);
+            if e.1 > edge.1 {
+                edge = e;
+            }
+        }
+    }
+    edge
 }
 
 /// Memory reads by held work's waits since the last frame summary.
@@ -653,7 +724,7 @@ pub(crate) fn flush_submits() {
 fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
     advance_finished_tokens();
-    let done = m.completed();
+    let done = m.finished();
     let ordered = order_completion();
     let finished = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).take_ready(done, ordered);
     if finished.is_empty() {
@@ -765,8 +836,18 @@ fn pump(s: &mut State, at: Cut) -> u32 {
     // in one of those has to name where it waits (stall_watch).
     let _at = stall_watch::enter(Site::Pump);
     let State { held, .. } = s;
-    let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, head: bool, queue: u8| {
+    // `MIX_METAL_ASYNC_QUEUE=1`: the class of a fence `Signal` this pump's
+    // readiness took from work still in the air, which the piece that runs on
+    // it must wait for on the GPU ([`edge_for`]).
+    let inflight: std::cell::Cell<Option<u8>> = std::cell::Cell::new(None);
+    let fence = |f: usize| {
+        let value = pending_fence_value(f);
+        if value > crate::fence::value(f as This) && inflight.get().is_none() {
+            inflight.set(Some(crate::fence::signal_queue(f as This)));
+        }
+        value
+    };
+    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, head: bool, queue: u8, wait: (u8, u64)| {
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
@@ -835,12 +916,12 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, head, queue, words: batch_words, keep_bytes, owed: Box::new(o) });
+        enqueue_submit(SubmitJob::Batch { seq: 0, head, queue, wait, words: batch_words, keep_bytes, owed: Box::new(o) });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `mix metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
-    let submit_batch = |items: Vec<(Arc<Segment>, bool)>, queue: u8| {
+    let submit_batch = |items: Vec<(Arc<Segment>, bool)>, queue: u8, wait: (u8, u64)| {
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
@@ -874,7 +955,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             let full = early
                 .is_some_and(|early| early.full(non_empty, crate::metal_early::estimate_us(words, 0)));
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words || full) {
-                submit_chunk(std::mem::take(&mut chunk), first && head_cut, queue);
+                submit_chunk(std::mem::take(&mut chunk), first && head_cut, queue, wait);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -886,7 +967,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk, first && head_cut, queue);
+            submit_chunk(chunk, first && head_cut, queue, wait);
         }
     };
     let mut run = |queue: usize, segments: Vec<Arc<Segment>>| {
@@ -898,7 +979,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         // Order separate command-list segments when concatenated into one
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
-        submit_batch(segments.into_iter().map(|s| (s, true)).collect(), class);
+        submit_batch(segments.into_iter().map(|s| (s, true)).collect(), class, edge_for(class, inflight.take()));
     };
     let mut run_joined = |queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
         // A piece joined across queues is one command buffer, so it is main
@@ -906,7 +987,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         let class = queue.map_or(asyncq::MAIN, queue_class);
         asyncq::note(class, asyncq::Count::Pieces);
         asyncq::note_by(class, asyncq::Count::Segments, segments.len() as u64);
-        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), class);
+        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), class, edge_for(class, inflight.take()));
     };
     let leaves = |s: &Arc<Segment>, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
         let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
@@ -920,7 +1001,10 @@ fn pump(s: &mut State, at: Cut) -> u32 {
     let mut signal = |f: usize, value: u64| {
         crate::fence::note_submitted(f as This, value);
         let pending_id = record_pending(Vec::new(), vec![(f, value)]);
-        enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
+        // The class of the queue the `Signal` is behind (`signal()` noted it
+        // when the title asked), which is what says when it is due.
+        let queue = crate::fence::signal_queue(f as This);
+        enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id, queue });
     };
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
@@ -936,12 +1020,18 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         owed: &mut finished,
         ahead: false,
         met_ahead: &|_| false,
-        joining: Some(crate::hold::Joining {
-            leaves: &leaves,
-            pending_leaves: Some(&pending_leaves_check),
-            can_join: &can_join,
-            run: &mut run_joined,
-        }),
+        // `MIX_METAL_ASYNC_QUEUE=1`: a joined piece is one command buffer, and
+        // so one command queue, which is what the switch exists to avoid.
+        joining: if asyncq::on() {
+            None
+        } else {
+            Some(crate::hold::Joining {
+                leaves: &leaves,
+                pending_leaves: Some(&pending_leaves_check),
+                can_join: &can_join,
+                run: &mut run_joined,
+            })
+        },
     });
     for (queue, _) in &done.waited {
         asyncq::note(queue_class(*queue), asyncq::Count::Waited);
@@ -1527,7 +1617,7 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
         pump(&mut s, Cut::Signal);
     } else {
         let pending_id = record_pending(Vec::new(), vec![(fence as usize, value)]);
-        enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
+        enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id, queue: queue_class(queue as usize) });
     }
 }
 
@@ -1620,6 +1710,8 @@ enum EncodeJob {
         serial: u64,
         /// The class of the title queue the piece came from ([`asyncq`]).
         queue: u8,
+        /// The dependency it states ([`SubmitJob::Batch::wait`]).
+        wait: (u8, u64),
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
     },
@@ -1688,8 +1780,8 @@ fn workers() {
                         };
                         let enc_t0 = std::time::Instant::now();
                         match job {
-                            EncodeJob::Batch { cb_handle, serial, queue, words, keep_bytes } => {
-                                if let Err(bad) = m.submit_words_enqueued_on(&words, cb_handle, serial, queue)
+                            EncodeJob::Batch { cb_handle, serial, queue, wait, words, keep_bytes } => {
+                                if let Err(bad) = m.submit_words_enqueued_on(&words, cb_handle, serial, queue, wait)
                                     && STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0
                                 {
                                     tracing::error!(word = bad, "metal: a recorded stream did not decode");
@@ -1756,7 +1848,7 @@ fn workers() {
                         SubmitJob::Uploads { seq: up_seq, mut stream, staging }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, queue: asyncq::MAIN, .. }) if !words.is_empty()) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, head: _, queue, words, keep_bytes, mut owed }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch { seq: b_seq, head: _, queue, wait, words, keep_bytes, mut owed }) = q.pop_front() else {
                                 unreachable!()
                             };
                             let up = stream.sealed();
@@ -1765,11 +1857,11 @@ fn workers() {
                             combined.push(super::Stream::BARRIER_WORD);
                             combined.extend_from_slice(&words);
                             owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), head: false, queue, words: combined, keep_bytes, owed }
+                            SubmitJob::Batch { seq: up_seq.max(b_seq), head: false, queue, wait, words: combined, keep_bytes, owed }
                         }
                         other => other,
                     };
-                    if let SubmitJob::Batch { ref mut seq, head, queue, ref mut words, ref mut keep_bytes, ref mut owed } = job
+                    if let SubmitJob::Batch { ref mut seq, head, queue, wait: _, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
                         // `MIX_METAL_EARLY_COMMIT=1`: stop merging into a
@@ -1797,7 +1889,7 @@ fn workers() {
                                         && !next.is_empty()
                                         && words.len() + next.len() <= max_merged_words
                             ) {
-                                let Some(SubmitJob::Batch { seq: next_seq, head: _, queue: _, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
+                                let Some(SubmitJob::Batch { seq: next_seq, head: _, queue: _, wait: _, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                     q.pop_front()
                                 else {
                                     unreachable!()
@@ -1841,16 +1933,18 @@ fn workers() {
                 };
                 SUBMIT_PHASE.store(job.phase(), Ordering::Relaxed);
                 match job {
-                    SubmitJob::Batch { seq, head: _, queue, words, keep_bytes, owed } => {
+                    SubmitJob::Batch { seq, head: _, queue, wait, words, keep_bytes, owed } => {
                         if words.is_empty() {
                             let ordered = order_completion();
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
-                                let p = if c.take_immediate(m.completed(), ordered) {
-                                    Some(*owed)
+                                let mut owed = *owed;
+                                owed.queue = queue;
+                                let p = if c.take_immediate(m.finished(), ordered) {
+                                    Some(owed)
                                 } else {
-                                    owe(&mut c.owed, last, *owed);
+                                    owe(&mut c.owed, last, owed);
                                     OWING.notify_one();
                                     None
                                 };
@@ -1865,7 +1959,7 @@ fn workers() {
                             }
                             continue;
                         }
-                        if parallel && let Some((cb_handle, serial)) = m.begin_submit_on(queue) {
+                        if parallel && let Some((cb_handle, serial)) = m.begin_submit_on(queue, wait) {
                             for (index, segment) in owed.segments.iter().enumerate() {
                                 if segment.preskin_trace_id != 0 {
                                     tracing::info!(seq, serial, index, segment = segment.preskin_trace_id,
@@ -1877,16 +1971,18 @@ fn workers() {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 c.last = c.last.max(serial);
                                 owed.serial = serial;
+                                owed.queue = queue;
                                 owe(&mut c.owed, serial, owed);
                                 OWING.notify_one();
                             }
+                            LAST_SERIAL[usize::from(queue)].store(serial, Ordering::Release);
                             record_committed_token(seq, serial);
-                            dispatch_encode(EncodeJob::Batch { cb_handle, serial, queue, words, keep_bytes });
+                            dispatch_encode(EncodeJob::Batch { cb_handle, serial, queue, wait, words, keep_bytes });
                             continue;
                         }
                         let enc_t0 = std::time::Instant::now();
                         let _enc = stall_watch::enter(Site::Encode);
-                        let res = m.submit_words(&words, queue);
+                        let res = m.submit_words(&words, queue, wait);
                         drop(_enc);
                         let encoded_ns = enc_t0.elapsed().as_nanos() as u64;
                         ENCODE_NS.fetch_add(encoded_ns, Ordering::Relaxed);
@@ -1930,15 +2026,20 @@ fn workers() {
                                 None => c.last,
                             };
                             owed.serial = s;
+                            owed.queue = queue;
                             owe(&mut c.owed, s, *owed);
                             OWING.notify_one();
                             s
                         };
+                        if serial.is_some() {
+                            LAST_SERIAL[usize::from(queue)].store(s, Ordering::Release);
+                        }
                         record_committed_token(seq, s);
                         drop(_commit);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
                         if parallel && let Some((cb_handle, serial)) = m.begin_submit() {
+                            UPLOADS_SERIAL.store(serial, Ordering::Release);
                             {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 c.last = c.last.max(serial);
@@ -1954,8 +2055,9 @@ fn workers() {
                         let res = m.submit(&mut stream);
                         drop(_enc);
                         ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        if res.is_ok() {
+                        if let Ok(serial) = res {
                             BUFFERS.fetch_add(1, Ordering::Relaxed);
+                            UPLOADS_SERIAL.store(serial, Ordering::Release);
                         }
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -2041,20 +2143,25 @@ fn workers() {
                         record_committed_token(seq, s);
                         drop(_commit);
                     }
-                    SubmitJob::Signal { fence, value, pending_id } => {
+                    SubmitJob::Signal { fence, value, pending_id, queue } => {
                         let ordered = order_completion();
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                            if c.take_immediate(m.completed(), ordered) {
+                            if c.take_immediate(m.finished(), ordered) {
                                 true
                             } else {
-                                let last = c.last;
+                                // Due once the class that signals it has run
+                                // the work it is behind: its own last serial,
+                                // or the frame's last commit if it has none.
+                                let committed = LAST_SERIAL[usize::from(queue)].load(Ordering::Acquire);
+                                let last = if committed == 0 { c.last } else { committed };
                                 owe(
                                     &mut c.owed,
                                     last,
                                     Owed {
                                         signals: vec![(fence, value)],
                                         pending_ids: vec![pending_id],
+                                        queue,
                                         ..Default::default()
                                     },
                                 );
@@ -2120,9 +2227,13 @@ fn workers() {
                             c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                         }
                     }
-                    c.owed.front().map_or(0, |(serial, _)| *serial)
+                    c.owed
+                        .front()
+                        .map_or((0, asyncq::MAIN), |(serial, owed)| (*serial, owed.queue))
                 };
-                m.wait(next, Duration::from_millis(100));
+                // Each class of the title's queue has its own completion event:
+                // a serial is carried by the queue it was committed to.
+                m.wait_on(next.0, next.1, Duration::from_millis(100));
                 if complete() {
                     let mut s = state();
                     pump(&mut s, Cut::Pay);
@@ -2150,8 +2261,8 @@ fn step_barrier(any_commands: bool, pending_barrier: &mut bool, need_barrier: bo
 /// Empty batches and fence signals may pay immediately only once both the GPU
 /// has reached `last` and no earlier serial's writes/signals are still queued
 /// in `owed` waiting for the completion thread to pay them.
-fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, completed: u64, last: u64) -> bool {
-    owed.is_empty() && completed >= last
+fn can_pay_immediately(owed: &VecDeque<(u64, Owed)>, finished: [u64; asyncq::CLASSES], last: u64) -> bool {
+    owed.is_empty() && asyncq::settled(finished) >= last
 }
 
 #[cfg(test)]
@@ -2187,31 +2298,62 @@ mod tests {
     #[test]
     fn fifo_completion_waits_while_earlier_owed_entries_remain_unpaid() {
         let mut owed = VecDeque::new();
-        assert!(can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 4, 5));
+        assert!(can_pay_immediately(&owed, [5, 0], 5));
+        assert!(!can_pay_immediately(&owed, [4, 0], 5));
 
         // Even once GPU completed >= last, queued unpaid writes/signals must go first.
         owe(&mut owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        assert!(!can_pay_immediately(&owed, 5, 5));
-        assert!(!can_pay_immediately(&owed, 99, 5));
+        assert!(!can_pay_immediately(&owed, [5, 0], 5));
+        assert!(!can_pay_immediately(&owed, [99, 0], 5));
 
         owed.pop_front();
-        assert!(can_pay_immediately(&owed, 5, 5));
+        assert!(can_pay_immediately(&owed, [5, 0], 5));
     }
 
     #[test]
     fn ordered_completion_waits_for_a_caller_applying_earlier_entries() {
         let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
         owe(&mut c.owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
-        let first = c.take_ready(5, true);
+        let first = c.take_ready([5, 0], true);
         assert_eq!(first[0].signals, [(1, 10)]);
         assert!(c.owed.is_empty() && c.paying);
-        assert!(!c.take_immediate(5, true));
+        assert!(!c.take_immediate([5, 0], true));
 
         owe(&mut c.owed, 6, Owed { signals: vec![(1, 20)], ..Default::default() });
-        assert!(c.take_ready(6, true).is_empty());
+        assert!(c.take_ready([6, 0], true).is_empty());
         c.paying = false;
-        let next = c.take_ready(6, true);
+        let next = c.take_ready([6, 0], true);
         assert_eq!(next[0].signals, [(1, 20)]);
+    }
+
+    /// `MIX_METAL_ASYNC_QUEUE=1`: an entry of the compute queue's is not paid
+    /// when the main queue's watermark passes its serial, and it holds the
+    /// main queue's entries behind it until it is.
+    #[test]
+    fn a_compute_entry_waits_for_the_compute_watermark() {
+        let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
+        owe(
+            &mut c.owed,
+            7,
+            Owed { queue: crate::asyncq::COMPUTE, signals: vec![(1, 7)], ..Default::default() },
+        );
+        owe(&mut c.owed, 9, Owed { signals: vec![(1, 9)], ..Default::default() });
+        // The main queue has finished 9; the compute queue has finished nothing.
+        assert!(c.take_ready([9, 0], true).is_empty());
+        // The compute queue reaching 7 pays it, and then the main entry behind
+        // it, which was finished already.
+        let paid = c.take_ready([9, 7], true);
+        assert_eq!(paid.len(), 2);
+        assert_eq!(paid[0].signals, [(1, 7)]);
+        assert_eq!(paid[1].signals, [(1, 9)]);
+    }
+
+    /// A main queue entry is not held up by the compute queue's watermark: its
+    /// own class is what pays it.
+    #[test]
+    fn a_main_entry_is_paid_by_the_main_watermark_alone() {
+        let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
+        owe(&mut c.owed, 4, Owed { signals: vec![(1, 4)], ..Default::default() });
+        assert_eq!(c.take_ready([4, 0], true).len(), 1);
     }
 }
