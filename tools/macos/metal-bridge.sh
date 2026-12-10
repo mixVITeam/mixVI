@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3209,6 +3209,43 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     return present_pipeline;
 }
 
+// A paced present (`MIX_PRESENT_PACE`, from the caller as `pace_ns`): every
+// frame is held for that long before it may reach the display, so a title that
+// renders at 20 to 27 fps shows each frame for the same number of refreshes
+// instead of 5, 6 or 7 by whatever the GPU happened to finish in. The
+// presentation time is worked out from the previous frame's actual
+// presentation, so the cadence stays on the refresh timeline instead of
+// drifting off it, and the hold is a floor: a frame that arrives after its pace
+// presents at once, which is why pacing adds no latency of its own.
+static void present_paced(id<MTLCommandBuffer> commands, id<CAMetalDrawable> drawable, u64 pace_ns)
+{
+    if (pace_ns) {
+        [commands presentDrawable:drawable afterMinimumDuration:(CFTimeInterval)pace_ns * 1e-9];
+    } else {
+        [commands presentDrawable:drawable];
+    }
+}
+
+// The refresh rate of the display the window is on, for the caller's pace
+// picker. Read once, and again after a `refit`, since the window may have moved
+// to another display; 60 when the screen will not say.
+static _Atomic uint32_t refresh_hz_read;
+static uint32_t display_refresh(void)
+{
+    uint32_t hz = atomic_load(&refresh_hz_read);
+    if (hz) return hz;
+    __block uint32_t found = 0;
+    macdrv->on_main_thread(^{
+        NSWindow *window = ((__bridge NSView *)metal_view).window;
+        NSScreen *screen = window.screen ?: [NSScreen mainScreen];
+        NSInteger most = screen.maximumFramesPerSecond;
+        found = most > 0 ? (uint32_t)most : 60;
+    });
+    if (!found) return 0;
+    atomic_store(&refresh_hz_read, found);
+    return found;
+}
+
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
 // clear to a colour that moves with the frame number when it is 0. The
 // present is committed behind everything submitted before it. `cpu_ns` is
@@ -3216,9 +3253,12 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // drawable. Every `refit` frames the drawable size follows the window.
 // Headless (`MIX_HEADLESS=1`) draws into a texture of the layer's size
 // instead of a drawable: nothing on the screen, and no display to wait for.
+// `pace_ns` is `MIX_PRESENT_PACE`'s hold for this frame, and `refresh_hz` is
+// the display's rate, which the caller paces to.
 struct present_args {
     u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
     u64 hud_gpu_us, hud_enc_us, hud_sync_us, hud_up_us, hud_pump_us, hud_reap_us, hud_pres_us, hud_budget_mb;
+    u64 pace_ns, refresh_hz;
 };
 static NTSTATUS present(void *p)
 {
@@ -3232,7 +3272,13 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
-        if (a->refit) fit_layer();
+        if (a->refit) {
+            fit_layer();
+            // The window may have moved to another display.
+            atomic_store(&refresh_hz_read, 0);
+        }
+        // The display's rate, for the caller's `MIX_PRESENT_PACE` picker.
+        a->refresh_hz = display_refresh();
         u64 asked = now_ns();
         id<CAMetalDrawable> drawable = nil;
         id<MTLTexture> target = nil;
@@ -3247,6 +3293,13 @@ static NTSTATUS present(void *p)
         if (!target) {
             a->cpu_ns = now_ns() - start;
             return 0;
+        }
+        // A pace is held by the layer's display link, so it cannot hold a frame
+        // for whole refreshes with display sync off (`MIX_METAL_FRAMEGEN_PRESENT`
+        // turns it off for frame generation).
+        if (a->pace_ns && !layer.displaySyncEnabled) {
+            macdrv->on_main_thread(^{ layer.displaySyncEnabled = YES; });
+            fprintf(stderr, "mix_metal: MIX_PRESENT_PACE: display sync back on, so a paced frame is held for whole refreshes\n");
         }
         // The shot clock starts at the first frame that will be presented,
         // windowed or headless.
@@ -3592,11 +3645,17 @@ static NTSTATUS present(void *p)
         // pair 45 ms apart and then nothing for 142 ms, one frame held for three refreshes and
         // the other for nine. The hold is half the interval by construction, so let it be, up
         // to 120 ms, past which the interval is a stall and not a frame.
-        double fg_half_dur = fg_ema_dt * 0.5;
+        // A paced frame is held for its whole pace, so a generated pair shares
+        // that hold instead of adding to it: half the pace each, which is also
+        // where the generated frame is submitted from.
+        double fg_half_dur = a->pace_ns ? (double)a->pace_ns * 0.5e-9 : fg_ema_dt * 0.5;
         if (fg_half_dur < 0.008) fg_half_dur = 0.008;
         if (fg_half_dur > 0.120) fg_half_dur = 0.120;
         id<MTLRenderPipelineState> fg_pipe_ref = pipeline;
         float fg_cover0 = cover[0], fg_cover1 = cover[1];
+        // The generated frame's share of the pace, read here because the block
+        // below outlives this frame's stack.
+        u64 pace_ns_half = a->pace_ns / 2;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
@@ -3661,7 +3720,7 @@ static NTSTATUS present(void *p)
                         }
                         [enc2 endEncoding];
                         atomic_fetch_add(&fg_2nd_shown, 1);
-                        [cb2 presentDrawable:d2];
+                        present_paced(cb2, d2, pace_ns_half);
                         [cb2 commit];
                     }
                 });
@@ -3671,7 +3730,9 @@ static NTSTATUS present(void *p)
             [commands encodeSignalEvent:chain_event value:pserial];
             [commands encodeSignalEvent:event value:pserial];
         }
-        if (drawable) [commands presentDrawable:drawable];
+        // A paced pair takes half the pace each, so the pair its frame
+        // generation makes still occupies one pace and stays evenly spaced.
+        if (drawable) present_paced(commands, drawable, did_fg ? a->pace_ns / 2 : a->pace_ns);
         [commands commit];
         os_unfair_lock_lock(&residency_lock);
         if (residency_added || (residency_removed && (residency_removed >= 64 || (a->frame & 15) == 0))) {

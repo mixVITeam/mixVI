@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 27;
+pub(crate) const ABI: u64 = 28;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -258,6 +258,12 @@ pub(crate) struct PresentArgs {
     pub(crate) hud_reap_us: u64,
     pub(crate) hud_pres_us: u64,
     pub(crate) hud_budget_mb: u64,
+    /// `MIX_PRESENT_PACE`: the nanoseconds this frame is held before it may
+    /// reach the display, or 0 to present it as soon as the drawable is free.
+    pub(crate) pace_ns: u64,
+    /// The display's refresh rate, which the library reads and the picker
+    /// paces to (0 while it is unknown).
+    pub(crate) refresh_hz: u64,
 }
 
 #[repr(C)]

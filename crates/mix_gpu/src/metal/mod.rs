@@ -711,6 +711,11 @@ struct Presenting {
     /// that no other field measures, so a run of `MIX_RAMLINE_BESIDE` has
     /// to know its size before deciding whether the lines move too.
     last_report_ns: u64,
+    /// The present pace (`MIX_PRESENT_PACE`), which holds every frame for a
+    /// whole number of the display's refreshes.
+    pace: crate::present_pace::Pace,
+    /// The display's refresh rate, as the library last read it (0: not yet).
+    refresh_hz: u32,
 }
 
 impl Presenting {
@@ -861,6 +866,12 @@ impl Metal {
             p.hud_phase_ns = cur_phase;
             p.hud_cpu_ns = p.cpu_ns;
         }
+        // `MIX_PRESENT_PACE`: the hold this frame gets, decided before the call
+        // because the library has to know it when it encodes the present. The
+        // display's rate comes back from the call that made the layer, so the
+        // first frame is unpaced and everything after it is not.
+        let refresh_hz = p.refresh_hz;
+        let pace_ns = p.pace.next_hold(Instant::now(), refresh_hz);
         let mut args = PresentArgs {
             frame,
             refit: u64::from(refit),
@@ -874,10 +885,12 @@ impl Metal {
             hud_reap_us: p.hud_us[5],
             hud_pres_us: p.hud_us[6],
             hud_budget_mb: budget::settings().map_or(0, |s| s.budget >> 20),
+            pace_ns,
             ..Default::default()
         };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
+        p.refresh_hz = args.refresh_hz as u32;
         let now = Instant::now();
         let since = *p.since.get_or_insert(now);
         p.frames += 1;

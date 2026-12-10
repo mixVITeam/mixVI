@@ -225,6 +225,11 @@ pub(crate) mod metal_residency;
 /// plain std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]
 pub(crate) mod metal_ramline;
+/// mac: even present pacing (`MIX_PRESENT_PACE`, off by default), so a title
+/// that renders at 20 to 27 fps holds each frame for the same number of the
+/// display's refreshes; plain std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod present_pace;
 /// mac: `MIX_METAL_SPLIT_LAZY_WRAPS`, the cut a refused lazily wrapped
 /// chunk gets; plain std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]
