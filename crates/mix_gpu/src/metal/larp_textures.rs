@@ -630,6 +630,8 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         return Vec::new();
     }
     let in_place = in_place();
+    static KEEP_COMPLETE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep_complete = *KEEP_COMPLETE.get_or_init(|| crate::switch::on("MIX_LARP_KEEP_COMPLETE_TEXTURES"));
     // The most a handle's texture may hold; None is the whole chain (v1).
     let cap = chain_cap().unwrap_or(u64::MAX);
     // The most changes this drain takes: all of them unless the burst fix is on.
@@ -665,7 +667,7 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         // frame whose budget the take ate would make no texture at all and the
         // backlog would never move. Opened here it is the making's own time, and
         // a frame that has a backlog always makes its first change.
-        |taken| fill(taken, in_place, cap, stream, frame_allowance(frame, per_frame), room),
+        |taken| fill(taken, in_place, cap, stream, frame_allowance(frame, per_frame), room, keep_complete),
         |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started, take_us.get()),
         |made| {
             count(made);
@@ -728,6 +730,10 @@ struct Change {
     /// A piece of it is still to upload: its texture is made and not shown, and
     /// the drain after this one goes on from `at`.
     incomplete: bool,
+    /// Whether `fill` left this change for a later drain (`made.left`) because
+    /// the frame budget stopped it: only then should `install` put `tiled`
+    /// back into `h.staging`.
+    deferred: bool,
     grow: bool,
     /// The texture a made one copies its kept levels from.
     from: Option<Arc<MetalTexture>>,
@@ -811,6 +817,7 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
             levels: (0, 0),
             at: crate::larp_drain::At::default(),
             incomplete: false,
+            deferred: false,
             grow: false,
             from: None,
             waited,
@@ -834,6 +841,7 @@ fn fill(
     stream: &mut super::Stream,
     allowance: Option<crate::larp_drain::Slot>,
     room: u64,
+    keep_complete: bool,
 ) -> Made {
     let mut made = Made::default();
     let mut bytes = 0u64;
@@ -863,6 +871,7 @@ fn fill(
         if made.handled > 0
             && (bytes >= room || crate::larp_drain::stops(bytes, DRAIN_BYTES, allowance, std::time::Instant::now()))
         {
+            c.deferred = true;
             made.left.push((c.handle, c.first));
             continue;
         }
@@ -879,6 +888,9 @@ fn fill(
             let Some((from, to)) = crate::larp_mips::levels_to_upload(c.first, t.loaded_from()) else {
                 continue;
             };
+            if keep_complete && c.tiled.is_none() {
+                continue;
+            }
             bytes += levels_bytes(&layout, from, to, slices);
             c.levels = crate::larp_mips::own_levels(from, to, t.first_mip());
             c.into = Some(Fit::Kept(t));
@@ -971,6 +983,17 @@ fn fill(
     // is not installed, and is the frames after's work.
     for (k, ran) in progress.into_iter().enumerate() {
         let c = &mut taken[item_of[k]];
+        if keep_complete && ran.failed {
+            // A replacement with missing rows must never become the visible
+            // texture. The current stream may still reference it until its
+            // submission finishes.
+            if let Some(Fit::Made(t)) = c.into.take() {
+                made.retired.push((Arc::new(*t), Slots::Leave));
+            }
+            c.incomplete = false;
+            tracing::debug!(handle = c.handle, "larp mips: preserving the texture after an incomplete upload");
+            continue;
+        }
         c.at = ran.at;
         c.incomplete = !ran.complete;
     }
@@ -1035,13 +1058,12 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
         // them.
         let held = h.cpu_read || s.loaded.contains(&c.handle);
         if c.into.is_none() {
-            // The fill made nothing of this change: the bound left it for the
-            // next drain, or it had no texture to go into. Its bytes were not
-            // uploaded, so they are still the handle's. A change that landed
-            // while the fill ran put its own bytes there, and those are the ones
-            // the next drain makes: it is the handle's last change, so
-            // `latest_changes` keeps it and this one goes.
-            if !held && h.staging.is_none() {
+            // Restore `c.tiled` ONLY when the budget bound deferred this change
+            // to `made.left` for the next drain. Changes skipped permanently
+            // (`layout == None`, `levels_to_upload == None`, or failed texture
+            // creation) are not re-queued, so putting their bytes back into
+            // `h.staging` orphans the `Vec<u8>` until handle release.
+            if c.deferred && !held && h.staging.is_none() {
                 h.staging = c.tiled;
             }
             continue;
@@ -1097,6 +1119,8 @@ struct ReportSnapshot {
     loaded: usize,
     waiting: usize,
     staging_mib: usize,
+    staging_loaded_mib: usize,
+    staging_streamed_mib: usize,
     /// Changes a drain stopped at a piece of: their texture is made and the
     /// frames after upload the rest of their levels.
     partial: usize,
@@ -1117,7 +1141,19 @@ fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
     }
     let frames = last.map_or(150.0, |t| (t.elapsed().as_secs_f64() * 30.0).max(1.0));
     *last = Some(std::time::Instant::now());
-    let staging_mib: usize = s.handles.values().filter_map(|h| h.staging.as_ref().map(Vec::len)).sum::<usize>() >> 20;
+    let mut staging_loaded_bytes = 0usize;
+    let mut staging_streamed_bytes = 0usize;
+    for (handle, h) in &s.handles {
+        let len = h.staging.as_ref().map_or(0, Vec::len);
+        if s.loaded.contains(handle) {
+            staging_loaded_bytes += len;
+        } else {
+            staging_streamed_bytes += len;
+        }
+    }
+    let staging_mib = (staging_loaded_bytes + staging_streamed_bytes) >> 20;
+    let staging_loaded_mib = staging_loaded_bytes >> 20;
+    let staging_streamed_mib = staging_streamed_bytes >> 20;
     // The loaded handles' textures: a resource placed whole in title memory has
     // one of ours as well, and the title's release of that resource is what may
     // take it away (`loaded_texture_released`).
@@ -1144,6 +1180,8 @@ fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
         waiting: s.ready.len(),
         partial: s.partial.len(),
         staging_mib,
+        staging_loaded_mib,
+        staging_streamed_mib,
         loaded_texture_mib,
         coarse_handles,
         read_buffers: s.mips.open_buffers(),
@@ -1152,7 +1190,19 @@ fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
 
 /// A line every 5 s while the port runs, with no lock of ours held.
 fn emit_report(n: ReportSnapshot) {
-    let ReportSnapshot { frames, handles, loaded, waiting, partial, staging_mib, loaded_texture_mib, coarse_handles, read_buffers } = n;
+    let ReportSnapshot {
+        frames,
+        handles,
+        loaded,
+        waiting,
+        partial,
+        staging_mib,
+        staging_loaded_mib,
+        staging_streamed_mib,
+        loaded_texture_mib,
+        coarse_handles,
+        read_buffers,
+    } = n;
     // The allocator of streamed memory's line beside it (larp's pager):
     // hand-outs, refusals for the budget or the arena, the title's counter.
     // It takes the pager's state, and the pager takes the memory table's build
@@ -1207,6 +1257,8 @@ fn emit_report(n: ReportSnapshot) {
         loaded_release = u8::from(loaded_release()),
         chain_cap_kib = chain_cap().map_or(-1, |bytes| (bytes >> 10) as i64),
         staging_mib,
+        staging_loaded_mib,
+        staging_streamed_mib,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
         views_coarse = VIEWS_COARSE.swap(0, Ordering::Relaxed),
         views_not_yet = VIEWS_NONE.swap(0, Ordering::Relaxed),
@@ -1900,5 +1952,106 @@ mod loaded {
         // ... and its staging with it, so a CPU read of it finds nothing.
         assert!(memory_start(handle, 8).is_none());
         drop(staging);
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    fn test_handle(layout: Option<Arc<mix_formats::texture::Layout>>, staging: Vec<u8>) -> Handle {
+        Handle {
+            desc: desc_of(&[0; 14]),
+            layout,
+            slices: 1,
+            size: staging.len(),
+            staging: Some(staging),
+            cpu_read: false,
+            shown: None,
+        }
+    }
+
+    #[test]
+    fn a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip: no Metal bridge");
+            return;
+        }
+        let handle = 0x1001;
+        let desc = desc_of(&burst::words());
+        let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
+        let original = Arc::new(external_texture_chain(handle as usize, &desc, 1, 1).expect("coarse texture"));
+        let mut state = State::default();
+        state.handles.insert(handle, Handle {
+            desc,
+            layout: Some(Arc::new(layout)),
+            slices: 1,
+            size: 1,
+            staging: Some(vec![0; 1]),
+            cpu_read: false,
+            shown: Some(original.clone()),
+        });
+        state.ready.push((handle, 0));
+        let mut taken = take(&mut state, usize::MAX);
+        let mut stream = super::super::Stream::default();
+        let mut made = fill(&mut taken, false, u64::MAX, &mut stream, None, u64::MAX, true);
+        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+        let shown = state.handles[&handle].shown.as_ref().expect("previous texture");
+        assert!(Arc::ptr_eq(shown, &original), "the truncated replacement never became visible");
+        assert_eq!(made.retired.len(), 1, "the failed replacement was retired");
+        for (texture, slots) in made.retired {
+            retire(texture, slots);
+        }
+        drop(state);
+        retire(original, Slots::Leave);
+    }
+
+    #[test]
+    fn permanent_skip_drops_staging_while_budget_deferral_restores_it() {
+        let mut s = State::default();
+        let h_perm = 0x1001u64;
+        let h_first = 0x1002u64;
+        let h_deferred = 0x1003u64;
+
+        // Handle 1 has `layout: None` and no `handled` work needed: `fill` will
+        // permanently skip it (`into == None`, `deferred == false`).
+        s.handles.insert(h_perm, test_handle(None, vec![0xAA; 4096]));
+        // Handle 2 has `layout: None` too so `fill` increments `handled` on it
+        // (`handled == 1`) without calling Metal, then handle 3 hits a 0-byte room
+        // budget and is marked `deferred = true` into `made.left`.
+        s.handles.insert(h_first, test_handle(None, vec![0xBB; 4096]));
+        s.handles.insert(h_deferred, test_handle(None, vec![0xCC; 8192]));
+
+        s.ready.push((h_perm, 0));
+        s.ready.push((h_first, 0));
+        s.ready.push((h_deferred, 0));
+
+        // Take only h_perm on first drain so it is guaranteed permanently skipped with room=1.
+        let mut s_single = State::default();
+        s_single.handles.insert(h_perm, test_handle(None, vec![0xAA; 4096]));
+        s_single.ready.push((h_perm, 0));
+        let mut stream = super::super::Stream::default();
+        let mut taken = take(&mut s_single, usize::MAX);
+        let mut made = fill(&mut taken, false, u64::MAX, &mut stream, None, 1, false);
+        assert!(made.left.is_empty());
+        assert!(!taken[0].deferred);
+        install(&mut s_single, &mut taken, &mut made, std::time::Instant::now(), 0);
+        assert!(
+            s_single.handles[&h_perm].staging.is_none(),
+            "non-deferred skipped change must not orphan bytes in h.staging"
+        );
+
+        // Now verify that when `handled > 0` and room == 0, `c` is marked `deferred = true`
+        // and its staging bytes are preserved for the next drain.
+        let mut taken2 = take(&mut s, usize::MAX);
+        let mut made2 = fill(&mut taken2, false, u64::MAX, &mut stream, None, 0, false);
+        assert_eq!(made2.left, vec![(h_first, 0), (h_deferred, 0)]);
+        assert!(!taken2[0].deferred);
+        assert!(taken2[1].deferred);
+        assert!(taken2[2].deferred);
+        install(&mut s, &mut taken2, &mut made2, std::time::Instant::now(), 0);
+        assert!(s.handles[&h_perm].staging.is_none());
+        assert_eq!(s.handles[&h_first].staging.as_deref(), Some(&vec![0xBB; 4096][..]));
+        assert_eq!(s.handles[&h_deferred].staging.as_deref(), Some(&vec![0xCC; 8192][..]));
     }
 }

@@ -14,6 +14,8 @@ The Metal prebuild resolves 28,158 of 28,164 pipeline records by default and 28,
 
 The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. A matched follow-up at the teller ran at 10.4 median FPS with severe overexposure. The residency trial recorded fewer evictions and longer stalls, so it remains opt-in. [Bank residency comparison](docs/reproduce-mixvi.md#live-view-heap-residency-comparison)
 
+The texture streamer now releases CPU-side staging bytes when it skips a change permanently. Uploads deferred by the frame budget keep the bytes they need for the next drain. [Texture staging verification](docs/reproduce-mixvi.md#check-texture-staging-memory)
+
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
 
 ### Streaming baseline (6 December 2026)

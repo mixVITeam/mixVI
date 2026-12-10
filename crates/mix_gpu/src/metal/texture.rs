@@ -4305,10 +4305,10 @@ pub(crate) struct ExternalUpload<'a> {
 /// bytes detiled.
 pub(crate) struct Progress {
     pub(crate) at: crate::larp_drain::At,
-    /// Every piece of the change is in: it is whole, and the handle may show it.
-    /// A piece whose detile failed also ends the walk, as it always has: the
-    /// change is installed with the levels that went.
+    /// The walk ended and needs no further drain.
     pub(crate) complete: bool,
+    /// A piece could not be staged or detiled before the walk ended.
+    pub(crate) failed: bool,
     pub(crate) bytes: u64,
 }
 
@@ -4436,7 +4436,7 @@ pub(crate) fn upload_externals(
             next += 1;
         }
         let mine = &jobs[start..next];
-        let mut p = Progress { at: item.at, complete: true, bytes: 0 };
+        let mut p = Progress { at: item.at, complete: true, failed: staged[change].failed, bytes: 0 };
         let mut last = None;
         let mut failed = false;
         for (job, &done) in mine.iter().zip(&outcomes[start..next]) {
@@ -4459,6 +4459,7 @@ pub(crate) fn upload_externals(
             last = Some(job.end);
         }
         if failed {
+            p.failed = true;
             // What it staged before the piece that did not detile is still
             // uploaded above; the room it took is not handed back, as the walk
             // had already spent it.
@@ -4508,6 +4509,7 @@ fn upload_one(
     let mut at = item.at;
     let mut staged = 0u64;
     let mut complete = taken.end == pieces.len();
+    let mut failed = false;
     for piece in &pieces[taken] {
         let lmip = t.first_mip + piece.level;
         let Some(info) = layout.mips.get(lmip as usize) else { break };
@@ -4541,9 +4543,10 @@ fn upload_one(
         // happens in `upload_externals`' parallel pass, over slices other jobs
         // hold too, so the room stays spent.
         let Some((handle, offset, ptr, _saved)) = batch.alloc(band_bytes) else {
-            // No staging for this piece: the change ends here, as it always has,
-            // and the frames after it show what went.
+            // No staging for this piece. Finish the attempt and report the
+            // failure so the caller can keep the currently displayed texture.
             complete = true;
+            failed = true;
             break;
         };
         jobs.push(PieceJob {
@@ -4565,7 +4568,7 @@ fn upload_one(
         staged += band_bytes as u64;
         at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
     }
-    Progress { at, complete, bytes: staged }
+    Progress { at, complete, failed, bytes: staged }
 }
 
 /// mac: copies, on the GPU, title levels `[from, mips)` of every slice from

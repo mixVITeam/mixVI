@@ -983,6 +983,11 @@ final class LauncherModel: ObservableObject {
     @Published var renderScale = Stored.decimal("renderScale", Graphics.profileScale) { didSet { save() } }
     /// "off", or the MetalFX drawable size.
     @Published var upscale = UserDefaults.standard.string(forKey: "upscale") ?? Graphics.profileUpscale { didSet { save() } }
+    /// Spatial MetalFX post-upscale sharpening strength (MIX_METALFX_SHARPEN, 0.0..0.5).
+    @Published var metalFXSharpen: Double = {
+        let v = UserDefaults.standard.double(forKey: "metalFXSharpen")
+        return (0.0...0.5).contains(v) ? v : 0.0
+    }() { didSet { save() } }
 
     // While a game runs, and the Mac's memory state.
     @Published var live: [LivePoint] = []
@@ -1210,6 +1215,7 @@ final class LauncherModel: ObservableObject {
         d.set(titleOutput, forKey: "titleOutput")
         d.set(renderScale, forKey: "renderScale")
         d.set(upscale, forKey: "upscale")
+        d.set(metalFXSharpen, forKey: "metalFXSharpen")
         if let larpSource { d.set(larpSource, forKey: "larpSource") }
     }
 
@@ -1469,8 +1475,13 @@ final class LauncherModel: ObservableObject {
         }
         if upscale == "off" {
             env["MIX_METALFX"] = "0"
-        } else if upscale != Graphics.profileUpscale {
-            env["MIX_METALFX_OUTPUT"] = upscale
+        } else {
+            if upscale != Graphics.profileUpscale {
+                env["MIX_METALFX_OUTPUT"] = upscale
+            }
+            if metalFXSharpen > 0.005 {
+                env["MIX_METALFX_SHARPEN"] = String(format: "%.2f", min(0.5, metalFXSharpen))
+            }
         }
         for (k, v) in try parseExtraSwitches() {
             env[k] = v

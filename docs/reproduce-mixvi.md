@@ -236,6 +236,24 @@ For an isolated descriptor comparison, keep section reuse off in both runs and s
 
 The Metal regression `oversized_single_mip_refusals_do_not_starve_later_deferred_slots` fills most of a small test cache, refuses 40 large single-mip speculative copies, and checks that the smaller textures later in the descriptor heap still load. Run it under Wine with the native Metal bridge enabled. It also checks that later passes cool down repeated refusals of the same large textures.
 
+### Check texture staging memory
+
+Export the settings under [Verify the native Metal build](#verify-the-native-metal-build), then run `sh tools/macos/test-wine.sh -p mix_gpu --lib larp_textures -- --nocapture`. Check that the output has no `SKIPPED` lines. The staging regression covers both a skipped change and a change deferred by the upload budget. The skipped change releases its bytes. The deferred change returns to the queue with its bytes available for upload.
+
+For a visible replay, compare the `larp mips (5 s)` lines after the same scene loads. When `waiting=0` and `drain_partial=0`, check `staging_mib`, `staging_loaded_mib` and `staging_streamed_mib`. The loaded field counts CPU copies retained for those texture handles. The streamed field counts CPU staging on other handles and can rise while uploads arrive. Before the fix, one bank replay reached 603 MiB of staging with the queue empty. The contributor's 16 GB M4 verification reported 133–138 MiB total staging and no measured streamed staging across 72 five-second samples.
+
+Use game captures to confirm the scene before comparing frame rates or memory. A saved-game prompt that sits at 30 FPS can look like a successful run in frame timing alone. If the test save cannot load, start a new game using a separate test profile and match that profile and route across both arms.
+
+An independent visible replay on the 16 GB M4 used the merged fix, a fresh test save, and 1080p spatial MetalFX. It reached the prison dayroom and recorded zero Metal command errors. Across 86 samples with neither queued nor partial uploads, CPU staging peaked at 173 MiB and streamed staging stayed at 0 MiB. From the cell to the dayroom, median FPS was 11.48, the median of the five-second p95 frame intervals was 131.0 ms, and the longest gap was 480.2 ms. Peak sampled Metal allocation in that interval was 8,344 MiB. Over the replay, process RSS peaked at 3,900 MiB and system swap rose from 2,184 MiB to a peak of 4,318 MiB. The fresh save changed the opening timing, so the replay ended in the dayroom and supplies no matched bank result.
+
+Set `MIX_LARP_KEEP_COMPLETE_TEXTURES=1` to try the upload-failure guard. When a replacement upload loses a piece, the guard keeps the previously displayed texture and retires the incomplete replacement after the GPU is finished with it. The switch is off by default. The `a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip` fixture uses deliberately truncated texture data and checks that the coarse texture survives. Use `MIX_LOG=info,mix_gpu::metal::larp_textures=debug` to log when the guard acts during play.
+
+The follow-up adjusted the recorded movement timings for a fresh test profile. It reached the bank teller at the 1,160-second bound with 1080p spatial MetalFX and zero Metal command errors. Between +860 and +1,000 game seconds, median rendered FPS was 8.31, the median of five-second p95 present intervals was 226.4 ms, and the longest gap was 1,141.2 ms. Peak sampled Metal allocation in that interval was 8,784 MiB. Across the full replay, peak process RSS was 4,525 MiB and peak system swap was 4,183 MiB. Streamed staging again measured 0 MiB in all 140 samples with no queued or partial uploads.
+
+The prison cell and corridor captures still show gaps in the ponytail and uniform. The affected cell capture had 106 MiB evicted and no nearby pipeline skips. The bank counter and hood highlights still clipped. These captures establish the remaining visual failures with the upload-failure guard enabled.
+
+With `MIX_METAL_KEEP_NAMED_RESIDENT=1`, each residency scan now reads a descriptor chunk once and the span budget looks up protected buffers in that snapshot. The native Metal descriptor fixture verifies that an active slot protects its backing and that clearing the slot removes this protection. Set `MIX_METAL_TRACE_REAP_MS=3` to time the `named descriptor spans` and `named descriptor buffers` scans in a visible comparison.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

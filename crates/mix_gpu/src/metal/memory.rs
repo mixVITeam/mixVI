@@ -2954,7 +2954,11 @@ fn sweep(frame: u64, m: &super::Metal) {
     // reading memory the GPU cannot reach: run n27's walk lost the hair, and
     // the client kept the drawing (`MIX_METAL_KEEP_NAMED_RESIDENT`).
     let keep_named = super::budget::keep_named_resident();
-    let in_slot = if keep_named { slot_named_handles() } else { Default::default() };
+    let in_slot = if keep_named {
+        trace_reap(frame, "named descriptor buffers", slot_named_handles)
+    } else {
+        Default::default()
+    };
     let (candidates, kept_named) = super::budget::without_slot_named(candidates, &in_slot, keep_named);
     super::budget::note_slot_kept(kept_named);
     LAST_CANDIDATES.store(candidates.len() as u64, Ordering::Relaxed);
@@ -3095,17 +3099,19 @@ fn trim_spans_to_the_budget(
     let candidates = super::budget::candidates(&|h| pinned.contains(&h));
     // The span budget runs before the device-pressure sweep. Apply the same
     // protection here so a live bindless address survives either path.
-    let span_ids: std::collections::HashMap<_, _> = if super::budget::keep_named_resident() {
-        SPANS.read().unwrap_or_else(|e| e.into_inner()).values()
-            .filter(|span| span.owned)
-            .map(|span| (span.handle, span.wrap_id))
-            .collect()
+    let named_spans: std::collections::HashSet<_> = if super::budget::keep_named_resident() {
+        trace_reap(frame, "named descriptor spans", || {
+            let live_wraps = crate::descriptor::metal::wraps_in_use();
+            SPANS.read().unwrap_or_else(|e| e.into_inner()).values()
+                .filter(|span| span.owned && live_wraps.contains(&span.wrap_id))
+                .map(|span| span.handle)
+                .collect()
+        })
     } else {
         Default::default()
     };
-    let (take, kept_named) = super::budget::spans_to_take(frame, idle, over, &candidates, |handle| {
-        span_ids.get(&handle).is_some_and(|&id| crate::descriptor::metal::wrap_in_use(id))
-    });
+    let (take, kept_named) =
+        super::budget::spans_to_take(frame, idle, over, &candidates, |handle| named_spans.contains(&handle));
     super::budget::note_slot_kept(kept_named);
     let (taken, taken_bytes) = if take.is_empty() { (0, 0) } else { super::budget::taken(&take) };
     // The ones just taken out are what the retirement may now let go: a span

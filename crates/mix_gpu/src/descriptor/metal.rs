@@ -2672,9 +2672,8 @@ pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
 }
 
 /// Every wrap instance id a live view heap's slot currently names (SRV, CBV or
-/// UAV): [`wrap_in_use`] for all of them at once, one pass over [`USES`] and
-/// one heap lookup, which is what a residency sweep can afford and a per-wrap
-/// question is not.
+/// UAV): [`wrap_in_use`] for all of them at once. Each descriptor chunk can
+/// appear under many wrap ids in [`USES`]. Read its current slots once.
 ///
 /// The sweep keeps what this answers out of the residency set
 /// (`crate::metal_residency::without_slot_named`): a slot holds the range's GPU
@@ -2690,29 +2689,20 @@ pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
     if heaps.is_empty() {
         return out;
     }
+    let mut chunks = FastSet::default();
     for shard in &USES {
         let uses = shard.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = uses.as_ref() else { continue };
-        for (&wrap_id, list) in map {
-            if wrap_id == 0 || out.contains(&wrap_id) {
-                continue;
-            }
-            for &(heap, chunk) in list {
-                let Some(h) = heaps.get(&heap) else { continue };
-                let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
-                if first >= h.slot_wraps.len() {
-                    continue;
-                }
-                let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.slot_wraps.len());
-                if h.slot_wraps[first..last]
-                    .iter()
-                    .any(|word| (word.load(Ordering::Relaxed) & WRAP_MASK) == wrap_id)
-                {
-                    out.insert(wrap_id);
-                    break;
-                }
-            }
-        }
+        chunks.extend(map.values().flat_map(|uses| uses.iter().copied()));
+    }
+    for (heap, chunk) in chunks {
+        let Some(h) = heaps.get(&heap) else { continue };
+        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.slot_wraps.len());
+        let Some(slots) = h.slot_wraps.get(first..last) else { continue };
+        // The reverse index also contains old bindings. The live slot words
+        // decide which addresses the GPU can still read.
+        out.extend(slots.iter().map(|word| word.load(Ordering::Relaxed) & WRAP_MASK).filter(|&id| id != 0));
     }
     out
 }
@@ -5523,6 +5513,10 @@ mod tests {
         h.slot_nulls[3].store(5, Ordering::Relaxed);
         h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         h.note_use_chunk(meta.wrap_id, 3 >> WRAP_CHUNK_SHIFT);
+        assert!(wraps_in_use().contains(&meta.wrap_id), "the residency snapshot keeps a live descriptor backing");
+        h.slot_wraps[3].store(0, Ordering::Relaxed);
+        assert!(!wraps_in_use().contains(&meta.wrap_id), "an old reverse-index entry alone keeps no backing resident");
+        h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         let before = forgotten();
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: inside the entries.

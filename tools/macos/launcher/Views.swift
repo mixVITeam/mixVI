@@ -530,6 +530,15 @@ struct ContentView: View {
                 Text("Off").tag("off")
                 ForEach(Graphics.upscales, id: \.self) { Text($0.replacingOccurrences(of: "x", with: "×")).tag($0) }
             }
+            if model.upscale != "off" {
+                HStack {
+                    Text("MetalFX sharpen")
+                    Slider(value: $model.metalFXSharpen, in: 0.0...0.5, step: 0.05)
+                    Text(model.metalFXSharpen < 0.005 ? "Off" : String(format: "%.2f", model.metalFXSharpen))
+                        .monospacedDigit()
+                        .frame(width: 40, alignment: .trailing)
+                }
+            }
             Text("Scene \(model.sceneSize) → game \(model.titleOutput.replacingOccurrences(of: "x", with: "×"))"
                 + (model.upscale == "off" ? "" : " → screen \(model.upscale.replacingOccurrences(of: "x", with: "×"))"))
                 .font(.caption).foregroundStyle(.white.opacity(0.72))
