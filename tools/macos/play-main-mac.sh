@@ -209,6 +209,17 @@ if [ "${MIX_GPU:-}" = metal ]; then
   d MIX_METALFX spatial
   d MIX_METALFX_OUTPUT 1920x1080
   d MIX_METALFX_TRACE 1
+  # `MIX_METALFX=temporal`: one MetalFX temporal pass from the title's render
+  # size straight to that output, in place of the title's own upscale and of the
+  # spatial pass (`docs/macos.md`). It serves the title's FidelityFX upscale
+  # call, so the title has to be on FSR, and the Series S patch that keeps it on
+  # its own upscaler has to be off. The render scale is the one above (0.833334
+  # of 1280x720 is 1066x600, 1.8x to 1080p); `MIX_RENDER_SCALE=0.75` is 960x540,
+  # 2x, the cheaper arm for a 30 fps target.
+  if [ "${MIX_METALFX:-}" = temporal ]; then
+    d MIX_UPSCALER 7
+    d MIX_UPSCALER_PATCH 0
+  fi
 fi
 d MIX_PATCH_MASKED all
 # Match MacBox GDK's current Rosetta default: macOS 26.x cannot safely resume
