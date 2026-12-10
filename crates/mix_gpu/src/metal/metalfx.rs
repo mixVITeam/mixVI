@@ -52,35 +52,46 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Upscale>> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Notes frame `upscale.frame`'s upscaling; the first one of a frame that is
-/// still waiting is dropped with a line, since two upscales in one frame is not
-/// something the title does and one of them would be lost silently.
+/// Notes a frame's upscaling, replacing one still waiting. That is not a fault:
+/// the presents run on their own thread and the title records a frame ahead, so
+/// a request can arrive before the one before it was shown, and the stamp below
+/// is what keeps each one with its own frame. Said once, because it happens
+/// whenever the two run out of step and the line is not worth a frame.
 pub(crate) fn note(upscale: Upscale) {
-    let Some(previous) = lock().replace(upscale) else {
-        return;
-    };
-    tracing::warn!(
-        frame = previous.frame,
-        "MetalFX temporal: a second upscaling for one frame replaced the first"
-    );
+    let replaced = lock().replace(upscale);
+    if replaced.is_some() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "MetalFX temporal: the title is recording ahead of the presents; an upscaling \
+                 that was never shown was replaced"
+            );
+        });
+    }
 }
 
-/// Takes the upscaling that belongs to the present of `frame`; `None` when the
-/// title dispatched none for it. A request for another frame is dropped, said
-/// once: it would read textures the frame being shown is already writing.
+/// Takes the upscaling that belongs to the present of `frame`, and only that
+/// one: `None` when the title dispatched none for it. A request for an older
+/// frame is dropped — one frame late would read textures the frame being shown
+/// has already begun to overwrite, which is tearing that follows the motion —
+/// and one for a newer frame is left waiting for its own present.
 pub(crate) fn take(frame: u64) -> Option<Upscale> {
-    let upscale = lock().take()?;
-    if upscale.frame == frame {
-        return Some(upscale);
+    let mut pending = lock();
+    match pending.as_ref() {
+        Some(upscale) if upscale.frame == frame => pending.take(),
+        Some(upscale) if upscale.frame < frame => {
+            let stale = pending.take();
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    upscaling = stale.as_ref().map_or(0, |u| u.frame),
+                    present = frame,
+                    "MetalFX temporal: an upscaling the presents passed by was dropped rather \
+                     than shown a frame late"
+                );
+            });
+            None
+        }
+        _ => None,
     }
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        tracing::warn!(
-            upscaling = upscale.frame,
-            present = frame,
-            "MetalFX temporal: an upscaling made for another frame was dropped rather than \
-             shown a frame late"
-        );
-    });
-    None
 }

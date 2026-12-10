@@ -1345,6 +1345,9 @@ static u64 mfx_temporal_reactive_fmt, mfx_temporal_auto_exposure;
 static u64 mfx_temporal_in_w, mfx_temporal_in_h, mfx_temporal_out_scaled_w, mfx_temporal_out_scaled_h;
 /// A scaler made this frame has no history: the first encode resets.
 static int mfx_temporal_fresh;
+/// Our output holds a frame's picture, so a later frame with nothing to
+/// upscale can show it rather than an uninitialised texture.
+static int mfx_temporal_have_picture;
 static u64 mfx_temporal_last_line_ns;
 static _Atomic u64 mfx_temporal_ran;
 static _Atomic u64 mfx_temporal_failed;
@@ -3991,22 +3994,17 @@ static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
                     (unsigned long long)mfx_temporal_waiting.frame, (unsigned long long)frame);
         mfx_temporal_waiting.frame = 0;
     }
-    // Nothing dispatched yet and nothing shown yet: the frame goes out as the
+    // Nothing dispatched yet and nothing ever shown: the frame goes out as the
     // title handed it over rather than as an empty output of ours.
-    if (!wanted && !mfx_temporal_out) return 0;
+    if (!wanted && !mfx_temporal_have_picture) return 0;
     id<MTLTexture> color = wanted && mfx_temporal_waiting.color ? OBJ(mfx_temporal_waiting.color) : nil;
     id<MTLTexture> depth = wanted && mfx_temporal_waiting.depth ? OBJ(mfx_temporal_waiting.depth) : nil;
     id<MTLTexture> motion = wanted && mfx_temporal_waiting.motion ? OBJ(mfx_temporal_waiting.motion) : nil;
     id<MTLTexture> exposure = wanted && mfx_temporal_waiting.exposure ? OBJ(mfx_temporal_waiting.exposure) : nil;
     id<MTLTexture> reactive = wanted && mfx_temporal_waiting.reactive ? OBJ(mfx_temporal_waiting.reactive) : nil;
-    // The output is ours, at the drawable's size, and it survives a frame that
-    // had no upscaling: a run then shows the last picture instead of the
-    // title's own output, which nothing fills on this route.
-    id<MTLTexture> out = mfx_private_texture(&mfx_temporal_out, &mfx_temporal_out_w,
-        &mfx_temporal_out_h, &mfx_temporal_out_fmt, &mfx_temporal_out_usage,
-        target.width, target.height, MTLPixelFormatBGRA8Unorm,
-        MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
-    if (!out) return 0;
+    // The scaler first: its output texture has to be made with the usage it
+    // asks for (`outputTextureUsage` includes shader write), and only a scaler
+    // knows what that is.
     id<MTLFXTemporalScaler> scaler = wanted ? mfx_get_temporal_scaler(
         color, depth, motion, exposure, reactive, target.width, target.height) : nil;
     if (scaler && !mfx_temporal_inputs_ok(color, depth, motion)) {
@@ -4016,6 +4014,16 @@ static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
                     "without its usage; the frame is not upscaled\n");
         scaler = nil;
     }
+    // The output is ours, at the drawable's size, and it survives a frame that
+    // had no upscaling: a run then shows the last picture instead of the
+    // title's own output, which nothing fills on this route.
+    MTLTextureUsage out_usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget |
+        (scaler ? scaler.outputTextureUsage : 0);
+    id<MTLTexture> out = mfx_private_texture(&mfx_temporal_out, &mfx_temporal_out_w,
+        &mfx_temporal_out_h, &mfx_temporal_out_fmt, &mfx_temporal_out_usage,
+        target.width, target.height, MTLPixelFormatBGRA8Unorm, out_usage);
+    if (!out) return 0;
+    if (!scaler && !mfx_temporal_have_picture) return 0;
     if (scaler) {
         // MetalFX's own allocations (its history) join the residency set before
         // it encodes, as the spatial scaler's do.
@@ -4079,6 +4087,7 @@ static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
         [mfx_commands commit];
         *commands = [queue commandBuffer];
         if (labels_enabled() && *commands) (*commands).label = @"present";
+        mfx_temporal_have_picture = 1;
     }
     *present_src = out;
     return 1;
