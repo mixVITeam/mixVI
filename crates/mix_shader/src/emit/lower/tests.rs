@@ -330,6 +330,52 @@ fn a_minimum_or_maximum_flushes_a_value_once() {
     assert_eq!(count(&three(0x157)), 95, "med3");
 }
 
+/// Mac, `MIX_NAN_SAFE_MINMAX` (`Mac::nan_safe_minmax`): a minimum or maximum
+/// answers the operand that is no NaN in code, and a clamp a NaN with 0, as
+/// DXIL's `FMin`, `FMax` and `fSaturate` and D3D12 do. The host's fast ones
+/// need not (the converter lowers all three to `air.fast_fmin`,
+/// `air.fast_fmax` and `air.fast_saturate`), so the test has to survive in
+/// the code: two compares with itself and two selects past a minimum or
+/// maximum, one compare and one select past a clamp. Off, neither is there.
+#[test]
+fn the_nan_safe_switch_answers_a_nan_in_code() {
+    // VOP3 `op vdst, src0, src1`, clamp at bit 15 of its first dword, where
+    // 256 + n is vn: v_add_f32 (0x103), v_min_f32 (0x10F), v_max_f32 (0x110).
+    let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32, clamp: bool| -> [u32; 2] {
+        [
+            0x35 << 26 | u32::from(clamp) << 15 | op << 16 | vdst,
+            s0 | s1 << 9,
+        ]
+    };
+    let body = |op: u32, clamp: bool| -> Vec<u32> {
+        [
+            vop3(0x103, 10, 257, 258, false), // v10 = v1 + v2
+            vop3(0x103, 11, 259, 260, false), // v11 = v3 + v4
+            vop3(op, 0, 266, 267, clamp),     // v0 = op(v10, v11)
+            vop3(0x103, 0, 256, 261, false),  // v0 = v0 + v5
+        ]
+        .concat()
+    };
+    let plain = super::Mac::default();
+    let safe = super::Mac {
+        nan_safe_minmax: true,
+        ..Default::default()
+    };
+    let count = |op: u32, clamp: bool, mac: super::Mac| {
+        lower_valu_mac(&body(op, clamp), mac).unwrap().shape.instructions
+    };
+    let grow = |op: u32, clamp: bool| count(op, clamp, safe) - count(op, clamp, plain);
+    // The other operand, in four instructions.
+    assert_eq!(grow(0x110, false), 4, "a maximum");
+    assert_eq!(grow(0x10F, false), 4, "a minimum");
+    // And the clamp's NaN is 0, in two more.
+    assert_eq!(grow(0x110, true), 6, "a maximum with clamp");
+    assert_eq!(grow(0x10F, true), 6, "a minimum with clamp");
+    // Nothing else in the float lowering moves.
+    assert_eq!(grow(0x103, false), 0, "an add");
+    assert_eq!(grow(0x103, true), 2, "an add with clamp");
+}
+
 #[test]
 fn vop3_conversion_modifiers_affect_the_lowering() {
     for (op, first, second, modifier) in [

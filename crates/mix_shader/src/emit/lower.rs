@@ -3052,7 +3052,7 @@ impl<'a> Lower<'a> {
         let addend_lo = m.bin(c, Bin::Sub, addend, addend_hi);
         let error = m.bin(c, Bin::Add, product_lo, addend_lo);
         // Saturation only changes the sum to an endpoint, neither a midpoint.
-        let sum = if clamp { self.unary(7, sum) } else { sum };
+        let sum = if clamp { self.saturate(sum) } else { sum };
         let bits = self.as_int(sum);
         let error_bits = self.as_int(error);
         let m = &mut self.s.m;
@@ -7408,7 +7408,7 @@ impl<'a> Lower<'a> {
                     return float(self, r);
                 }
                 if v.clamp {
-                    r = self.unary(7, r);
+                    r = self.saturate(r);
                 }
                 // The f16 result goes to one half; the other half stays.
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
@@ -8066,7 +8066,7 @@ impl<'a> Lower<'a> {
                 return Err("an output modifier on a 16-bit operation");
             }
             if v.clamp {
-                f = l.unary(7, f);
+                f = l.saturate(f);
             }
             let h = l.narrow16(f);
             l.write_half(inst, h, guard)
@@ -8422,7 +8422,7 @@ impl<'a> Lower<'a> {
                     _ => self.fmad(xs[0], xs[1], xs[2]),
                 };
                 if v.clamp {
-                    f = self.unary(7, f);
+                    f = self.saturate(f);
                 }
                 self.narrow16(f)
             } else {
@@ -9486,7 +9486,7 @@ impl<'a> Lower<'a> {
             f = self.s.m.bin(c, Bin::Mul, f, k);
         }
         if v.clamp {
-            f = self.unary(7, f);
+            f = self.saturate(f);
         }
         self.f32_to_f16(c, f)
     }

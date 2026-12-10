@@ -3,6 +3,11 @@
 //! RDNA2's `v_max_f32` orders -0 below +0 where DXIL's `FMax` takes either.
 //! In a file of its own so that `lower.rs` stays under the asset policy's
 //! file size limit.
+//!
+//! Also the NaN-safe forms (`MIX_NAN_SAFE_MINMAX`): DXIL's `FMin`, `FMax`
+//! and `fSaturate` answer the operand that is no NaN, and 0 for a NaN, as
+//! D3D12 does. The host's fast versions need not, so [`Lower::nan_or_number`]
+//! and [`Lower::saturate`] say it in code where the switch asks.
 
 use super::Lower;
 use crate::emit::bitcode::{Bin, V, pred};
@@ -72,6 +77,11 @@ impl Lower<'_> {
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        let r = if self.x.mac.nan_safe_minmax {
+            self.nan_or_number(a, b, r)
+        } else {
+            r
+        };
         // An operand that holds no zero and no denormal cannot be one of the
         // two zeros the fix-up decides, so the host's answer stands.
         if self.known_no_zero(a) || self.known_no_zero(b) {
@@ -95,6 +105,35 @@ impl Lower<'_> {
         };
         let signed = self.as_float(sign);
         self.s.m.select(c, zeros, signed, r)
+    }
+
+    /// `r`, the host's maximum or minimum of `a` and `b`, with the operand
+    /// that is no NaN answered wherever one of them is, as DXIL's `FMin` and
+    /// `FMax` and D3D12 do. The converter lowers both to its fast ones
+    /// (`air.fast_fmin`, `air.fast_fmax`; `tools/macos/metal-bridge.sh`),
+    /// which need not, and this switch's whole point is to see which answer a
+    /// picture took.
+    fn nan_or_number(&mut self, a: V, b: V, r: V) -> V {
+        let c = self.cur;
+        let nan_a = self.s.m.cmp(c, pred::UNO, a, a);
+        let nan_b = self.s.m.cmp(c, pred::UNO, b, b);
+        let r = self.s.m.select(c, nan_b, a, r);
+        self.s.m.select(c, nan_a, b, r)
+    }
+
+    /// The output modifier `clamp`, DXIL's `fSaturate`: the value in [0, 1],
+    /// and 0 for a NaN, as D3D12's Saturate defines it. With
+    /// `MIX_NAN_SAFE_MINMAX` the NaN is answered here, where the converter's
+    /// `air.fast_saturate` need not.
+    pub(super) fn saturate(&mut self, f: V) -> V {
+        let r = self.unary(7, f);
+        if !self.x.mac.nan_safe_minmax {
+            return r;
+        }
+        let c = self.cur;
+        let nan = self.s.m.cmp(c, pred::UNO, f, f);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, nan, zero, r)
     }
 
     /// The median of three. With a NaN among them the hardware gives the

@@ -298,6 +298,14 @@ pub(crate) struct Mac {
     /// `emit::Options::face_barriers`), instead of the program getting no
     /// barrier at all.
     pub face_barriers: bool,
+    /// A minimum, maximum or clamp says what DXIL and D3D12 say of a NaN in
+    /// code — the other operand, or 0 — instead of leaving it to the host
+    /// ([`Lower::nan_or_number`](super::Lower), [`super::Lower::saturate`],
+    /// `emit::Options::nan_safe_minmax`, `MIX_NAN_SAFE_MINMAX`). Off by
+    /// default: the converter lowers both to its fast ones, which need not
+    /// keep D3D's answer, and the switch is the test of whether the picture
+    /// depends on it.
+    pub nan_safe_minmax: bool,
 }
 
 thread_local! {

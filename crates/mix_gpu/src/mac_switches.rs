@@ -964,6 +964,35 @@ pub(crate) fn host_daz() -> bool {
     })
 }
 
+/// Whether a minimum, maximum or clamp answers a NaN in code, as DXIL's
+/// `FMin`, `FMax` and `fSaturate` and D3D12 define it, instead of leaving it
+/// to the host (`mix_shader::emit::Options::nan_safe_minmax`,
+/// `lower::Mac::nan_safe_minmax`, `Lower::nan_or_number`, `Lower::saturate`):
+/// only with `MIX_NAN_SAFE_MINMAX=1`.
+///
+/// The title's programs are converted with fast math in effect whatever we
+/// ask: Apple's converter lowers every `FMin`, `FMax` and `fSaturate` in them
+/// to `air.fast_fmin`, `air.fast_fmax` and `air.fast_saturate`, each called
+/// with the `afn` flag, and no setting of `IRCompilerSetCompatibilityFlags`
+/// or any other entry the converter exposes turns that off. D3D's answer for
+/// a NaN operand (the other one; 0 for a clamp) is then the host's to keep or
+/// not, and the lowering elsewhere takes it as kept (`lower::flush`'s median,
+/// `lower::fast_math`'s known constants). This asks for it in code: a compare
+/// of each operand with itself and a select. Off, the translation is what it
+/// was.
+pub(crate) fn nan_safe_minmax() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MIX_NAN_SAFE_MINMAX").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "MIX_NAN_SAFE_MINMAX=1: a minimum, maximum or clamp answers a NaN in code (the other operand, or 0), as D3D12 does"
+            );
+        }
+        on
+    })
+}
+
 /// `MIX_DISPATCH_CLAMPS`'s rule: on only for `1`.
 fn dispatch_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")

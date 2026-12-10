@@ -145,7 +145,7 @@ impl Lower<'_> {
     /// The output modifier `clamp` (DXIL `saturate`) of `f`: no denormal
     /// where `f` is none.
     pub(super) fn saturate_known(&mut self, f: V) -> V {
-        let r = self.unary(7, f);
+        let r = self.saturate(f);
         if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
             self.note_flushed(r);
         }

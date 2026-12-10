@@ -504,6 +504,16 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
+    // And the NaN-safe minimum, maximum and clamp (`MIX_NAN_SAFE_MINMAX=1`);
+    // off, nothing.
+    let key = if options.nan_safe_minmax {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"nan safe minmax");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`MIX_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();
@@ -926,6 +936,7 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
         host_daz: crate::mac_switches::host_daz(),
+        nan_safe_minmax: crate::mac_switches::nan_safe_minmax(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),
@@ -1598,6 +1609,20 @@ mod tests {
         let on = mix_shader::emit::Options { first_lane_exact: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { first_lane_exact: false, ..off }));
+    }
+
+    /// `MIX_NAN_SAFE_MINMAX` changes the code of every program with a
+    /// minimum, maximum or clamp in it, so the cache keys on it: on, its own
+    /// entries; off, the key without it.
+    #[test]
+    fn the_cache_keys_on_the_nan_safe_minimum_and_maximum() {
+        let off = mix_shader::emit::Options::default();
+        let on = mix_shader::emit::Options { nan_safe_minmax: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(mix_shader::emit::Options { nan_safe_minmax: false, ..off })
+        );
     }
 
     /// `MIX_FACE_BARRIERS` changes the translation of the program it
