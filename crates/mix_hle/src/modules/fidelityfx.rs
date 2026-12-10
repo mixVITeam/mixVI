@@ -771,9 +771,19 @@ fn temporal_upscale(dispatch: &DispatchUpscale) -> u32 {
     // What the title actually hands over, once: the render size, the jitter, the
     // motion-vector scale it gives, and whether it dropped its history. These are
     // the plan's two unknowns, and the only way to read them without a picture.
+    //
+    // `output_format` is the format of the resource the title wanted its own
+    // upscale written into (dispatch resource 6, whose `description` is AMD's
+    // `FfxResourceDescription`: type, **format**, width, height, depth, mips,
+    // flags, usage). Nothing fills that resource on this route — the bridge's
+    // scaler writes its own `BGRA8Unorm` output and the present shows that — so
+    // this is the one way to learn whether 8 bits out is right: 8-bit means the
+    // title's upscale is display-referred and matches, 16F means it is not, and
+    // MetalFX clips everything above 1.
     once!(
         info,
         render = ?upscale.render,
+        output_format = dispatch.resources[6].description[1],
         jitter = ?upscale.jitter,
         motion_scale = ?upscale.motion_scale,
         pre_exposure = upscale.pre_exposure,

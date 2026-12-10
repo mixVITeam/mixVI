@@ -150,6 +150,15 @@ A 60-line Objective-C query, run on this Mac, created scalers for our exact size
 | rg11b10Float | depth32Float | scaler created |
 | rgba8Unorm | depth32Float | scaler created |
 | rgba16Float | depth32Float + stencil8 | scaler created |
+| rgba16Float | r32Float | scaler created |
+
+The last row is what the helper's arm sends. An IOSurface cannot back a depth or
+stencil texture at all ("cannot create compressed, depth, or stencil
+textures"), so the title's `depth32Float_stencil8` is converted to `r32Float` by
+a kernel and crosses as one; MetalFX accepts `r32Float` as a temporal scaler's
+`depthTextureFormat`, so no conversion into a depth format is needed in the
+helper. That query took 844 ms for its first scaler (the one-time MetalFX
+compile) and 12-13 ms for each after it.
 
 `supportsDevice` for temporal: 1. The device's content scale range is 1.0 to 3.0;
 ours is 1.8. The scaler asks for `shaderRead` on colour, depth and motion, and
