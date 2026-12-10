@@ -1406,7 +1406,9 @@ static NSString *const MFX_DEPTH_SOURCE =
 struct mfx_helper_msg {
     uint32_t kind, frame;
     float jitter_x, jitter_y, pre_exposure;
-    uint32_t reset;
+    // `reset` and `depth_reversed` are the scaler's own: the title's history
+    // drop, and which way round its depth buffer runs.
+    uint32_t reset, depth_reversed;
     uint32_t io_color, io_depth, io_motion, io_out, io_prev;
     uint32_t width, height, out_width, out_height;
     uint32_t sig_len, done_len;
@@ -1622,7 +1624,7 @@ static int mfx_helper_surfaces(id<MTLTexture> color, NSUInteger ow, NSUInteger o
 static int mfx_helper_frame(id<MTLCommandBuffer> *commands, id<MTLTexture> *present_src,
         id<MTLTexture> color, id<MTLTexture> depth, id<MTLTexture> motion,
         id<MTLTexture> target, float jitter_x, float jitter_y, float pre_exposure,
-        int reset, u64 frame)
+        int reset, int depth_reversed, u64 frame)
 {
     if (!mfx_helper_ready && !mfx_helper_start()) return 0;
     if (!mfx_helper_surfaces(color, target.width, target.height)) return 0;
@@ -1665,6 +1667,7 @@ static int mfx_helper_frame(id<MTLCommandBuffer> *commands, id<MTLTexture> *pres
     m.jitter_x = jitter_x; m.jitter_y = jitter_y;
     m.pre_exposure = pre_exposure;
     m.reset = reset ? 1 : 0;
+    m.depth_reversed = depth_reversed ? 1 : 0;
     m.sent_ms = (double)now_ns() / 1e6;
     dispatch_semaphore_t done = mfx_helper_done;
     [commands_now addCompletedHandler:^(id<MTLCommandBuffer> finished) {
@@ -4457,7 +4460,8 @@ static int mfx_temporal_frame(id<MTLCommandBuffer> *commands,
         mfx_temporal_fresh = 0;
         int ran = mfx_helper_frame(commands, present_src, hcolor, hdepth, hmotion, target,
                 mfx_f32(mfx_temporal_waiting.jitter_x), mfx_f32(mfx_temporal_waiting.jitter_y),
-                mfx_f32(mfx_temporal_waiting.pre_exposure), reset, frame);
+                mfx_f32(mfx_temporal_waiting.pre_exposure), reset,
+                mfx_temporal_waiting.depth_reversed ? 1 : 0, frame);
         if (ran) mfx_temporal_have_picture = 1;
         return ran;
     }
@@ -8827,7 +8831,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp" "$helper_tmp"' EXIT
 struct msg {
     uint32_t kind, frame;
     float jitter_x, jitter_y, pre_exposure;
-    uint32_t reset;
+    uint32_t reset, depth_reversed;
     uint32_t io_color, io_depth, io_motion, io_out, io_prev;
     uint32_t width, height, out_width, out_height;
     uint32_t sig_len, done_len;
@@ -8931,6 +8935,7 @@ int main(int argc, char **argv) {
                 scaler.jitterOffsetY = m.jitter_y;
                 scaler.preExposure = m.pre_exposure;
                 scaler.reset = m.reset ? YES : NO;
+                scaler.depthReversed = m.depth_reversed ? YES : NO;
                 scaler.motionVectorScaleX = (float)m.width;
                 scaler.motionVectorScaleY = (float)m.height;
                 id<MTLCommandBuffer> commands = [queue commandBuffer];
