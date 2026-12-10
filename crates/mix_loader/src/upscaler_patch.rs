@@ -17,7 +17,8 @@
 //!
 //! * the console profile is Series S (on a Series X the title returns 6
 //!   itself: nothing here runs or prints, whatever the switch says);
-//! * `MIX_UPSCALER_PATCH` is not `0`;
+//! * `MIX_UPSCALER_PATCH` is not `0`, or nothing serves FSR 4 anyway
+//!   (`MIX_UPSCALER_STEER=0` keeps the `0` meaning what it says);
 //! * the host's FidelityFX does not serve the title's, unless
 //!   `MIX_UPSCALER_PATCH=1` asks for the patch all the same;
 //! * the executable is the build the offsets are for, by its BLAKE3;
@@ -31,6 +32,11 @@
 /// host's FidelityFX serves. Unset or anything else: the default, patched
 /// on a Series S unless the host's FidelityFX serves.
 pub const SWITCH: &str = "MIX_UPSCALER_PATCH";
+
+/// The switch that decides what a [`SWITCH`] of `0` means when there is
+/// nothing serving FSR 4. `0`: honour it, and leave the world black.
+/// Unset or anything else: patch anyway (see [`overridden`]).
+pub const STEER: &str = "MIX_UPSCALER_STEER";
 
 /// How the BLAKE3 (hex) of the executable the offsets are for starts.
 const BUILD: &str = "b99f876b74d4a77f";
@@ -68,14 +74,33 @@ fn switch(value: Option<&str>) -> Switch {
     }
 }
 
+/// Whether a `MIX_UPSCALER_PATCH=0` is overridden: it asks to leave the
+/// title on FSR 4, but FSR 4's passes draw nothing unless the host's
+/// FidelityFX serves them (this module's first paragraph), so a `0` with
+/// nothing to serve it leaves the world black at twice the frame cost — the
+/// `MIX_UPSCALER=7 MIX_UPSCALER_PATCH=0` route does exactly that on a
+/// backend with no host GPU (`n30-prison-fsr31`, `n28-prison-fsrgate1080`).
+/// `MIX_UPSCALER_STEER=0` keeps the old reading; `1` and the default are
+/// unaffected.
+pub fn overridden(
+    switch_value: Option<&str>,
+    steer_value: Option<&str>,
+    host_fidelityfx: bool,
+) -> bool {
+    switch(switch_value) == Switch::Off
+        && !host_fidelityfx
+        && switch(steer_value) != Switch::Off
+}
+
 /// Whether to patch, from everything but the image's bytes. `None`: not a
 /// Series S, so nothing is done or said. `Some(Err(why))`: the title's
-/// choice stays. `switch_value` is the value of [`SWITCH`], `build` the
-/// BLAKE3 (hex) of the original executable, and `host_fidelityfx` whether
-/// the host's FidelityFX serves the title's.
+/// choice stays. `switch_value` is the value of [`SWITCH`], `steer_value`
+/// that of [`STEER`], `build` the BLAKE3 (hex) of the original executable,
+/// and `host_fidelityfx` whether the host's FidelityFX serves the title's.
 pub fn wanted(
     series_s: bool,
     switch_value: Option<&str>,
+    steer_value: Option<&str>,
     build: &str,
     host_fidelityfx: bool,
 ) -> Option<Result<(), &'static str>> {
@@ -86,7 +111,7 @@ pub fn wanted(
     let known = build
         .get(..BUILD.len())
         .is_some_and(|start| start.eq_ignore_ascii_case(BUILD));
-    Some(if switch == Switch::Off {
+    Some(if switch == Switch::Off && !overridden(switch_value, steer_value, host_fidelityfx) {
         Err("MIX_UPSCALER_PATCH=0")
     } else if host_fidelityfx && switch != Switch::On {
         Err(
@@ -126,16 +151,24 @@ fn check(size: u32, read: impl Fn(u32) -> Bytes) -> Result<(), String> {
     }
 }
 
-/// The start-up line's text, after the `upscaler` label.
+/// The start-up line's text, after the `upscaler` label. `steered`: the `0`
+/// of [`SWITCH`] was overridden (see [`overridden`]), which the line has to
+/// say or the operator takes a run for the arm they asked for.
 #[cfg(any(windows, test))]
-fn line(done: &Result<(), String>) -> String {
+fn line(done: &Result<(), String>, steered: bool) -> String {
     match done {
         Ok(()) => {
             let places: Vec<String> = SITES.iter().map(|&(rva, _)| format!("+{rva:#x}")).collect();
-            format!(
+            let mut text = format!(
                 "patched at {}: on Series S the title's choice returns type 6, its own upscaler, not FSR 4 ({SWITCH}=0 leaves it alone)",
                 places.join(" and ")
-            )
+            );
+            if steered {
+                text.push_str(&format!(
+                    ". {SWITCH}=0 was overridden: the host's FidelityFX does not serve the title's here, so FSR 4's passes would draw nothing and the world would be black at twice the frame cost; {STEER}=0 honours the 0"
+                ));
+            }
+            text
         }
         Err(why) => format!("not patched, the title's choice stays (FSR 4 on Series S): {why}"),
     }
@@ -186,15 +219,17 @@ fn patch(base: u64, size: u32) -> Result<(), String> {
 pub fn at_start(
     series_s: bool,
     switch_value: Option<&str>,
+    steer_value: Option<&str>,
     build: &str,
     host_fidelityfx: bool,
     base: u64,
     size: u32,
 ) -> Option<String> {
-    let done = wanted(series_s, switch_value, build, host_fidelityfx)?
+    let steered = overridden(switch_value, steer_value, host_fidelityfx);
+    let done = wanted(series_s, switch_value, steer_value, build, host_fidelityfx)?
         .map_err(str::to_owned)
         .and_then(|()| patch(base, size));
-    Some(line(&done))
+    Some(line(&done, steered && done.is_ok()))
 }
 
 #[cfg(test)]
@@ -328,36 +363,76 @@ mod tests {
     fn a_series_x_gets_nothing_whatever_the_switch_says() {
         for value in [None, Some("0"), Some("1"), Some("x")] {
             for host in [false, true] {
-                assert_eq!(wanted(false, value, KNOWN, host), None);
-                assert_eq!(wanted(false, value, "00", host), None);
+                assert_eq!(wanted(false, value, None, KNOWN, host), None);
+                assert_eq!(wanted(false, value, None, "00", host), None);
             }
         }
     }
 
     #[test]
     fn a_series_s_of_the_known_build_is_patched_unless_switched_off() {
-        assert_eq!(wanted(true, None, KNOWN, false), Some(Ok(())));
-        assert_eq!(wanted(true, Some("1"), KNOWN, false), Some(Ok(())));
-        assert_eq!(wanted(true, Some("yes"), KNOWN, false), Some(Ok(())));
+        assert_eq!(wanted(true, None, None, KNOWN, false), Some(Ok(())));
+        assert_eq!(wanted(true, Some("1"), None, KNOWN, false), Some(Ok(())));
+        assert_eq!(wanted(true, Some("yes"), None, KNOWN, false), Some(Ok(())));
         assert_eq!(
-            wanted(true, None, &KNOWN.to_uppercase(), false),
+            wanted(true, None, None, &KNOWN.to_uppercase(), false),
             Some(Ok(()))
         );
-        let off = wanted(true, Some("0"), KNOWN, false).unwrap().unwrap_err();
+        let off = wanted(true, Some("0"), Some("0"), KNOWN, false)
+            .unwrap()
+            .unwrap_err();
         assert_eq!(off, "MIX_UPSCALER_PATCH=0");
         // Off also when the host's FidelityFX serves, and for another build.
-        assert_eq!(wanted(true, Some("0"), KNOWN, true), Some(Err(off)));
-        assert_eq!(wanted(true, Some("0"), "00", false), Some(Err(off)));
+        assert_eq!(wanted(true, Some("0"), None, KNOWN, true), Some(Err(off)));
+        assert_eq!(wanted(true, Some("0"), Some("0"), "00", false), Some(Err(off)));
+    }
+
+    /// A route that asks for `MIX_UPSCALER_PATCH=0` to get FSR 4 served has
+    /// nothing serving it when the host's FidelityFX is absent (`MIX_GPU=metal`
+    /// has no host D3D12 device at all), and the `0` then leaves the title on
+    /// FSR 4, which draws nothing and costs twice the frame: `n30-prison-fsr31`
+    /// (black from 55 s, 11.85 fps against 24.2) and `n28-prison-fsrgate1080`
+    /// (9.79) are that run. Overriding the `0` there is the whole point; the
+    /// old reading stays behind `MIX_UPSCALER_STEER=0`.
+    #[test]
+    fn a_patch_0_with_nothing_serving_fsr_4_is_overridden_unless_steer_says_otherwise() {
+        assert!(overridden(Some("0"), None, false));
+        assert_eq!(wanted(true, Some("0"), None, KNOWN, false), Some(Ok(())));
+        let on = line(&Ok(()), true);
+        assert!(
+            on.contains("MIX_UPSCALER_PATCH=0 was overridden")
+                && on.contains("MIX_UPSCALER_STEER=0"),
+            "{on}"
+        );
+        assert!(
+            !line(&Ok(()), false).contains("overridden"),
+            "the plain line explains nothing it did not do"
+        );
+        // The old reading, for anyone who wants it.
+        assert!(!overridden(Some("0"), Some("0"), false));
+        assert_eq!(
+            wanted(true, Some("0"), Some("0"), KNOWN, false)
+                .unwrap()
+                .unwrap_err(),
+            "MIX_UPSCALER_PATCH=0"
+        );
+        // Nothing to override: the host serves (so the 0 is honest), no 0 at
+        // all (the default already patches), or a switch we do not read.
+        for steer in [None, Some("1"), Some("yes")] {
+            assert!(!overridden(Some("0"), steer, true), "the host serves");
+            assert!(!overridden(None, steer, false), "no 0 to override");
+            assert!(!overridden(Some("1"), steer, false), "1 asks for the patch");
+        }
     }
 
     #[test]
     fn the_hosts_fidelityfx_keeps_fsr_4_unless_asked() {
-        let why = wanted(true, None, KNOWN, true).unwrap().unwrap_err();
+        let why = wanted(true, None, None, KNOWN, true).unwrap().unwrap_err();
         assert!(
             why.contains("FidelityFX") && why.contains("MIX_UPSCALER_PATCH=1"),
             "{why}"
         );
-        assert_eq!(wanted(true, Some("1"), KNOWN, true), Some(Ok(())));
+        assert_eq!(wanted(true, Some("1"), None, KNOWN, true), Some(Ok(())));
     }
 
     #[test]
@@ -365,7 +440,7 @@ mod tests {
         let other = "c99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         for build in [other, "", "b99f876b", "unknown"] {
             for value in [None, Some("1")] {
-                let why = wanted(true, value, build, false).unwrap().unwrap_err();
+                let why = wanted(true, value, None, build, false).unwrap().unwrap_err();
                 assert!(why.contains("not the build"), "{build:?}: {why}");
             }
         }
@@ -374,7 +449,7 @@ mod tests {
 
     #[test]
     fn the_line_says_where_or_why_not() {
-        let on = line(&Ok(()));
+        let on = line(&Ok(()), false);
         assert!(
             on.starts_with("patched at +0x7e93f0 and +0x5400190: "),
             "{on}"
@@ -383,7 +458,7 @@ mod tests {
             on.contains("type 6") && on.contains("MIX_UPSCALER_PATCH=0"),
             "{on}"
         );
-        let off = line(&Err("MIX_UPSCALER_PATCH=0".into()));
+        let off = line(&Err("MIX_UPSCALER_PATCH=0".into()), false);
         assert!(
             off.starts_with("not patched, ") && off.ends_with(": MIX_UPSCALER_PATCH=0"),
             "{off}"

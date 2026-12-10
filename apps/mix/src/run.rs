@@ -415,6 +415,7 @@ pub fn run(
     if let Some(line) = mix_loader::upscaler_patch::at_start(
         matches!(console, Console::SeriesS),
         std::env::var(mix_loader::upscaler_patch::SWITCH).ok().as_deref(),
+        std::env::var(mix_loader::upscaler_patch::STEER).ok().as_deref(),
         &hash,
         // In the registry only when the host's FidelityFX serves.
         mix_hle::registry().iter().any(|m| m.serves("amd_fidelityfx_loader_xbox.dll")),
