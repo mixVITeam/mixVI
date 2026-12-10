@@ -1,9 +1,10 @@
 //! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API, served by the
 //! host's PC build of it on the host GPU when the user names a folder that
-//! holds one (`MIX_FIDELITYFX_DIR`), or by MetalFX's temporal scaler when
-//! `MIX_METALFX=temporal`. Without either, or if the PC build offers no
-//! upscaler for the host GPU, this module stays out of the registry and the
-//! title's own console DLLs run as before.
+//! holds one (`MIX_FIDELITYFX_DIR`), or by MetalFX's temporal scaler when the
+//! route is asked for under either of its names (`MIX_METALFX=temporal`,
+//! `MIX_METAL_TEMPORAL_UPSCALE=1|on|temporal|helper`). Without either, or if
+//! the PC build offers no upscaler for the host GPU, this module stays out of
+//! the registry and the title's own console DLLs run as before.
 //!
 //! The MetalFX route answers the same five functions and needs no DLL at all:
 //! the context is a word, the queries (jitter phases and offsets, memory) are
@@ -25,6 +26,9 @@
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+// Every caller is a Windows host's, so on the host this module is compiled for
+// its tests alone and most of it is dead there.
+#![cfg_attr(not(windows), allow(dead_code, unused_macros))]
 
 // AMD's DLL route is a Windows host's, and so is the dispatch into it; the
 // parameter mapping at the bottom is arithmetic, so its tests run on the build
@@ -236,7 +240,8 @@ macro_rules! once {
 pub fn use_host_dir(dir: Option<&Path>) {
     if temporal() {
         tracing::info!(
-            "FidelityFX: MIX_METALFX=temporal answers the title's upscaler with MetalFX's temporal scaler; \
+            "FidelityFX: the temporal route (MIX_METALFX=temporal, or \
+             MIX_METAL_TEMPORAL_UPSCALE) answers the title's upscaler with MetalFX's temporal scaler; \
              no AMD DLL is loaded"
         );
         return;
@@ -447,14 +452,33 @@ fn host_state(state: u32) -> Option<u32> {
 // are switches.
 
 /// Whether the MetalFX temporal scaler serves the title's own upscale:
-/// `MIX_METALFX=temporal`. `spatial`, `1` and unset keep today's path, and so
-/// does AMD's DLL: `temporal` takes neither.
+/// `MIX_METALFX=temporal`, or the route's own name
+/// (`MIX_METAL_TEMPORAL_UPSCALE=1|on|temporal|helper`), which exists so an arm
+/// does not have to move `MIX_METALFX`, that every measured run sets to
+/// `spatial`. Both have to count here or the switch cannot arrange the serving
+/// it names: `serving()` decides whether this module is in the registry at all,
+/// and the helper arm measured on `n30-prison-helper`
+/// (`MIX_METALFX=none MIX_METAL_TEMPORAL_UPSCALE=helper`) therefore never
+/// reached the bridge, its dispatch never being served — the arm was the title's
+/// own FSR 4 instead. `spatial`, `0` and unset keep today's path, and so does
+/// AMD's DLL: the temporal route takes neither.
 pub(crate) fn temporal() -> bool {
-    temporal_of(std::env::var_os("MIX_METALFX").as_deref())
+    temporal_of(
+        std::env::var_os("MIX_METALFX").as_deref(),
+        std::env::var_os("MIX_METAL_TEMPORAL_UPSCALE").as_deref(),
+    )
 }
 
-fn temporal_of(mode: Option<&OsStr>) -> bool {
-    mode.is_some_and(|m| m.eq_ignore_ascii_case("temporal"))
+/// [`temporal`] on its two switch values, read as the bridge reads them
+/// (`metal-bridge.sh`: `1`, `on` and `temporal` for the in-process route and
+/// `helper` for the arm64 process).
+fn temporal_of(mode: Option<&OsStr>, named: Option<&OsStr>) -> bool {
+    if mode.is_some_and(|m| m.eq_ignore_ascii_case("temporal")) {
+        return true;
+    }
+    named
+        .and_then(OsStr::to_str)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "temporal" | "helper"))
 }
 
 /// `MIX_METALFX_MV_SIGN`: 1 (the default) hands the motion vectors over as the
@@ -1209,16 +1233,41 @@ mod tests {
     }
 
     /// One switch value, and only that one, puts MetalFX in place of the
-    /// title's upscale.
+    /// title's upscale — under either name the route goes by.
     #[test]
     fn only_temporal_takes_the_titles_upscale_away() {
-        let mode = |text: &str| temporal_of(Some(OsStr::new(text)));
+        let mode = |text: &str| temporal_of(Some(OsStr::new(text)), None);
+        let named = |text: &str| temporal_of(None, Some(OsStr::new(text)));
         assert!(mode("temporal"));
         assert!(mode("Temporal"));
         for other in ["spatial", "1", "0", "temporal ", ""] {
             assert!(!mode(other), "{other:?}");
         }
-        assert!(!temporal_of(None));
+        assert!(!temporal_of(None, None));
+        // `MIX_METAL_TEMPORAL_UPSCALE`: the same route under its own name, and
+        // the only way the helper arm can get its dispatch served while
+        // `MIX_METALFX` stays `spatial`.
+        for yes in ["1", "on", "temporal", "helper", " HELPER "] {
+            assert!(named(yes), "{yes:?}");
+            assert!(temporal_of(Some(OsStr::new("spatial")), Some(OsStr::new(yes))), "{yes:?}");
+        }
+        for no in ["0", "", "off", "spatial", "none", "helpers"] {
+            assert!(!named(no), "{no:?}");
+        }
+        // `n30-prison-helper`'s route: named, and never served until this.
+        assert!(temporal_of(Some(OsStr::new("none")), Some(OsStr::new("helper"))));
+    }
+
+    /// The switch that names this route has to arrange the serving it names:
+    /// without `MIX_METALFX=temporal` the module stayed out of the registry, so
+    /// the title's dispatch was never served and `n30-prison-helper` measured
+    /// the title's own FSR 4 with the helper unreachable.
+    #[test]
+    fn the_routes_own_name_arranges_its_serving() {
+        assert!(temporal_of(Some(OsStr::new("none")), Some(OsStr::new("helper"))));
+        assert!(temporal_of(Some(OsStr::new("spatial")), Some(OsStr::new("1"))));
+        assert!(!temporal_of(Some(OsStr::new("none")), None));
+        assert!(!temporal_of(Some(OsStr::new("spatial")), Some(OsStr::new("0"))));
     }
 
     /// The two signs default to what the title passes and only `-1` flips them.
