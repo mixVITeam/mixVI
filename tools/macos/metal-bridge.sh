@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the bridge to Metal for MIX_GPU=metal (crates/mix_gpu/src/metal):
-#   tools/macos/metal-bridge.sh OUTPUT_DIR WINDOWS_CC
+#   tools/macos/metal-bridge.sh OUTPUT_DIR WINDOWS_CC [--ensure]
 # It writes OUTPUT_DIR/x86_64-unix/mix_metal.so, an x86_64 macOS library
 # that calls Metal, and OUTPUT_DIR/x86_64-windows/mix_metal.dll, a PE stub
 # marked as a Wine builtin DLL. Wine loads the stub with the library as its
@@ -16,13 +16,41 @@
 set -e
 out="$1"
 cc="$2"
-[ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
+mode="${3:-build}"
+if [ -z "$out" ] || [ -z "$cc" ] || { [ "$mode" != build ] && [ "$mode" != --ensure ]; }; then
+    echo "usage: $0 OUTPUT_DIR WINDOWS_CC [--ensure]" >&2
+    exit 2
+fi
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
+if [ "${4:-}" != locked ]; then
+    exec /usr/bin/lockf -k "$out/.mix-metal-build.lock" /bin/sh "$0" "$out" "$cc" "$mode" locked
+fi
 so="$out/x86_64-unix/mix_metal.so"
 dll="$out/x86_64-windows/mix_metal.dll"
+receipt="$out/.mix-metal-build"
+cc_file="$(command -v "$cc")"
+
+# The receipt covers the build inputs and both outputs. Hash contents so
+# restoring a file with an old timestamp or replacing one output is detected.
+fingerprint() {
+    for input do
+        digest="$(shasum -a 256 <"$input")" || return 1
+        printf '%s\n' "${digest%% *}"
+    done
+}
+
+sources="$(fingerprint "$0" "$cc_file")"
+if [ "$mode" = --ensure ] && [ -s "$receipt" ] && [ -s "$so" ] && [ -s "$dll" ]; then
+    if built="$(fingerprint "$so" "$dll")" && [ "$(cat "$receipt")" = "$(printf '%s\n' "$sources" "$built")" ]; then
+        exit 0
+    fi
+fi
+
+printf '%s\n' "Preparing the native Metal bridge" >&2
 so_tmp="$so.tmp.$$"
 dll_tmpdir=$(mktemp -d); dll_tmp="$dll_tmpdir/mix_metal.dll"
-trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
+receipt_tmp="$receipt.tmp.$$"
+trap 'rm -f "$so_tmp" "$dll_tmp" "$receipt_tmp"; rmdir "$dll_tmpdir" 2>/dev/null || true' EXIT
 
 build_commit=$(git rev-parse --short HEAD 2>/dev/null || echo "")
 build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
@@ -558,7 +586,18 @@ static void mark_archive_dirty_on_queue(void)
 {
     u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
     if (!archive_save_queue) return;
-    if (n >= 64) {
+    // Each save serializes the whole shard, and the system's archiver leaves
+    // a gpuarchiver-* folder of its own in the app's cache folder per save
+    // that is never reused: at 64 adds a save, a long session left about
+    // 7,000 of them a day (gigabytes). Saving in bigger batches
+    // (`MIX_METAL_ARCHIVE_SAVE_EVERY`, 256 by default) cuts that; the 15 s
+    // timer below still saves a smaller batch.
+    static u64 save_every;
+    if (!save_every) {
+        u64 v = env_u64("MIX_METAL_ARCHIVE_SAVE_EVERY", 256);
+        save_every = v ? v : 256;
+    }
+    if (n >= save_every) {
         save_archive_on_queue();
         return;
     }
@@ -1330,7 +1369,7 @@ static _Atomic int mfx_traced_success;
 static CGSize mfx_drawable_size;
 static id<MTLFXSpatialScaler> mfx_spatial;
 static u64 mfx_in_w, mfx_in_h, mfx_out_w, mfx_out_h, mfx_in_fmt, mfx_out_fmt;
-static id<MTLTexture> mfx_input, mfx_output;
+static id<MTLTexture> mfx_input, mfx_output, mfx_sharp;
 static u64 mfx_input_w, mfx_input_h, mfx_input_fmt, mfx_input_usage;
 static u64 mfx_output_w, mfx_output_h, mfx_output_fmt, mfx_output_usage;
 
@@ -1364,6 +1403,11 @@ struct temporal_args {
     char err[128];
 };
 static struct temporal_args mfx_temporal_waiting;
+
+static u64 mfx_sharp_w, mfx_sharp_h, mfx_sharp_fmt, mfx_sharp_usage;
+static float mfx_sharpen_strength;
+static id<MTLComputePipelineState> mfx_sharpen_pso;
+static int mfx_sharpen_attempted;
 static void mfx_init(void);
 static void mfx_temporal_warm(void);
 static id<MTLTexture> mfx_temp_texture(MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
@@ -1729,6 +1773,17 @@ static void mfx_init(void)
         (tu_on || (mode && strcasecmp(mode, "temporal") == 0));
     const char *trace = getenv("MIX_METALFX_TRACE");
     mfx_trace = trace && strcmp(trace, "1") == 0;
+    const char *sharpen = getenv("MIX_METALFX_SHARPEN");
+    if (mfx_spatial_enabled && sharpen && sharpen[0]) {
+        char *end = NULL;
+        double v = strtod(sharpen, &end);
+        while (end && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) end++;
+        if (end != sharpen && end && *end == '\0' && isfinite(v) && v >= 0.0 && v <= 0.5) {
+            mfx_sharpen_strength = (float)v;
+        } else {
+            fprintf(stderr, "mix_metal: MIX_METALFX_SHARPEN expects a number in [0, 0.5]\n");
+        }
+    }
     const char *output = getenv("MIX_METALFX_OUTPUT");
     if ((mfx_spatial_enabled || mfx_temporal_enabled) && output && output[0]) {
         unsigned w, h;
@@ -1750,10 +1805,11 @@ static void mfx_init(void)
                 (unsigned long)mfx_drawable_size.height);
         mfx_temporal_warm();
     } else if (mode && mode[0]) {
-        fprintf(stderr, "mix_metal: MetalFX spatial %s (supported=%d, output=%lux%lu)\n",
+        fprintf(stderr, "mix_metal: MetalFX spatial %s (supported=%d, output=%lux%lu, sharpen=%.2f)\n",
                 mfx_spatial_enabled ? "enabled" : "unavailable or disabled",
                 mfx_spatial_ok, (unsigned long)mfx_drawable_size.width,
-                (unsigned long)mfx_drawable_size.height);
+                (unsigned long)mfx_drawable_size.height,
+                mfx_sharpen_strength);
     }
 }
 
@@ -2027,6 +2083,57 @@ static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
     mfx_in_w = in_w; mfx_in_h = in_h; mfx_out_w = out_w; mfx_out_h = out_h;
     mfx_in_fmt = (u64)in_fmt; mfx_out_fmt = (u64)out_fmt;
     return scaler;
+}
+
+static id<MTLComputePipelineState> mfx_init_sharpen_pipeline(void)
+{
+    if (mfx_sharpen_pso) return mfx_sharpen_pso;
+    if (mfx_sharpen_attempted) return nil;
+    mfx_sharpen_attempted = 1;
+    static NSString *const MFX_SHARPEN_SOURCE = @
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "kernel void mfx_sharpen(\n"
+        "    texture2d<float, access::read> src [[texture(0)]],\n"
+        "    texture2d<float, access::write> dst [[texture(1)]],\n"
+        "    constant float &strength [[buffer(0)]],\n"
+        "    uint2 gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    uint w = dst.get_width();\n"
+        "    uint h = dst.get_height();\n"
+        "    if (gid.x >= w || gid.y >= h) return;\n"
+        "    int2 p = int2(gid);\n"
+        "    int2 maxp = int2(int(w) - 1, int(h) - 1);\n"
+        "    float4 c = src.read(gid);\n"
+        "    float3 n = src.read(uint2(clamp(p + int2( 0, -1), int2(0), maxp))).rgb;\n"
+        "    float3 s = src.read(uint2(clamp(p + int2( 0,  1), int2(0), maxp))).rgb;\n"
+        "    float3 l = src.read(uint2(clamp(p + int2(-1,  0), int2(0), maxp))).rgb;\n"
+        "    float3 r = src.read(uint2(clamp(p + int2( 1,  0), int2(0), maxp))).rgb;\n"
+        "    float3 mn = min(c.rgb, min(min(n, s), min(l, r)));\n"
+        "    float3 mx = max(c.rgb, max(max(n, s), max(l, r)));\n"
+        "    float3 avg = 0.25f * (n + s + l + r);\n"
+        "    float3 sharp = clamp(c.rgb + (4.0f * strength) * (c.rgb - avg), mn, mx);\n"
+        "    dst.write(float4(sharp, c.a), gid);\n"
+        "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:MFX_SHARPEN_SOURCE options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "mix_metal: MetalFX sharpen shader compile failed: %s\n",
+                err ? err.localizedDescription.UTF8String : "?");
+        return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"mfx_sharpen"];
+    if (!fn) {
+        fprintf(stderr, "mix_metal: MetalFX sharpen function lookup failed\n");
+        return nil;
+    }
+    mfx_sharpen_pso = [device newComputePipelineStateWithFunction:fn error:&err];
+    if (!mfx_sharpen_pso) {
+        fprintf(stderr, "mix_metal: MetalFX sharpen pipeline failed: %s\n",
+                err ? err.localizedDescription.UTF8String : "?");
+        return nil;
+    }
+    return mfx_sharpen_pso;
 }
 
 static void discord_rpc_start(void);
@@ -3984,6 +4091,36 @@ static NTSTATUS present(void *p)
                     [mfx_commands commit];
                     commands = [queue commandBuffer];
                     present_src = out;
+                    if (mfx_sharpen_strength > 0.0f && commands) {
+                        id<MTLComputePipelineState> sharp_pso = mfx_init_sharpen_pipeline();
+                        if (sharp_pso) {
+                            id<MTLTexture> sharp = mfx_private_texture(
+                                &mfx_sharp, &mfx_sharp_w, &mfx_sharp_h,
+                                &mfx_sharp_fmt, &mfx_sharp_usage,
+                                target.width, target.height, MTLPixelFormatBGRA8Unorm,
+                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+                            if (sharp) {
+                                os_unfair_lock_lock(&residency_lock);
+                                if (residency_added) residency_commit_locked();
+                                os_unfair_lock_unlock(&residency_lock);
+                                id<MTLComputeCommandEncoder> enc = [commands computeCommandEncoder];
+                                if (labels_enabled()) enc.label = @"metalfx_sharpen";
+                                [enc waitForFence:fence];
+                                [enc setComputePipelineState:sharp_pso];
+                                [enc setTexture:out atIndex:0];
+                                [enc setTexture:sharp atIndex:1];
+                                [enc setBytes:&mfx_sharpen_strength
+                                       length:sizeof(mfx_sharpen_strength)
+                                      atIndex:0];
+                                [enc dispatchThreadgroups:MTLSizeMake(
+                                    (target.width + 15) / 16, (target.height + 15) / 16, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                [enc updateFence:fence];
+                                [enc endEncoding];
+                                present_src = sharp;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -9015,5 +9152,12 @@ pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
 { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+[ "$(fingerprint "$0" "$cc_file")" = "$sources" ] || {
+    echo "Metal bridge sources changed during the build. Launch again to build the current version." >&2
+    exit 1
+}
+built="$(fingerprint "$so_tmp" "$dll_tmp")"
+printf '%s\n' "$sources" "$built" >"$receipt_tmp"
 mv -f "$so_tmp" "$so"
 mv -f "$dll_tmp" "$dll"
+mv -f "$receipt_tmp" "$receipt"

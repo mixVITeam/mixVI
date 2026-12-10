@@ -14,7 +14,11 @@ The Metal prebuild resolves 28,158 of 28,164 pipeline records by default and 28,
 
 The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. A matched follow-up at the teller ran at 10.4 median FPS with severe overexposure. The residency trial recorded fewer evictions and longer stalls, so it remains opt-in. [Bank residency comparison](docs/reproduce-mixvi.md#live-view-heap-residency-comparison)
 
-The texture streamer now releases CPU-side staging bytes when it skips a change permanently. Uploads deferred by the frame budget keep the bytes they need for the next drain. [Texture staging verification](docs/reproduce-mixvi.md#check-texture-staging-memory)
+The latest visible bank replay reached the teller with zero Metal command errors. It measured 11.04 median FPS from the prison office to the bank. In the prison cell and corridor, the updated shaders showed more detail in shadow and ran at 7.39 median FPS. The same runtime with the original shader list reached 13.22 FPS. Dark dayroom faces and clipped bank highlights are still visible in the native Metal lighting output. [Lighting replay](docs/reproduce-mixvi.md#lighting-replay-after-the-five-shader-updates)
+
+The texture streamer releases CPU-side staging bytes when it skips a change permanently. Uploads deferred by the frame budget keep their bytes for the next drain. The mip extent trial reduced replacement textures and peak CPU staging. Median FPS fell from 14.18 to 13.68 from the prison cell to the corridor, and the longest gap grew from 169 to 286 ms. The switch remains opt-in. [Texture streaming verification](docs/reproduce-mixvi.md#check-texture-staging-memory) · [Visible comparison](docs/reproduce-mixvi.md#streamed-mip-extent-comparison)
+
+An opt-in ray intersection change skips unused calculations and matched every result in the native Metal test. Gameplay verification is pending. [Ray intersection verification](docs/reproduce-mixvi.md#ray-intersection-branches-on-native-metal)
 
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
 
@@ -87,7 +91,17 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 
 ## Play
 
-Use `MIX_*` for runtime switches, `tools/macos/mix.sh` for the command-line launcher, and `mix.toml` for local configuration. An existing `victory.toml` is read when `mix.toml` is absent. Rebuild the Metal bridge after upgrading from a build that used the old executable and bridge names.
+### macOS Launcher
+
+The repository includes a native SwiftUI launcher (`tools/macos/launcher/`) with presets for Apple Silicon Macs, MetalFX resolution/sharpening sliders, a Controls & Live Controller Tester view, integrated shader prewarm progress, and run history. Build and open it with:
+
+```sh
+sh tools/macos/launcher.sh
+```
+
+### Command line
+
+Use `MIX_*` for runtime switches, `tools/macos/mix.sh` for the command-line launcher, and `mix.toml` for local configuration. An existing `victory.toml` is read when `mix.toml` is absent.
 
 ```sh
 game_dir="/Volumes/YourDrive/YourGameFolder"
@@ -96,7 +110,7 @@ export MIX_MIXVI_PROFILE=1
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
 
-The first launch shows shader translation and pipeline build progress. An earlier cold build took about 11 minutes on an M4. Later launches can reuse the prepared caches. When the optional local larp tables are available, the log reports the texture and rain hooks and the applied code patches.
+The standard launcher checks the bundled Metal bridge and rebuilds it when its sources or outputs have changed. The first launch shows shader translation and pipeline build progress. An earlier cold build took about 11 minutes on an M4. Later launches can reuse the prepared caches. When the optional local larp tables are available, the log reports the texture and rain hooks and the applied code patches.
 
 To rebuild every shader and pipeline from scratch, set `MIX_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `MIX_LARP_MIPS=0`, `MIX_LARP_LANE_PAIRS=0`, `MIX_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
 

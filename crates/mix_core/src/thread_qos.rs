@@ -75,6 +75,10 @@ pub enum Role {
     Background,
 }
 
+/// Bit flag passed to `mix_thread.so` to request Mach precedence boost (+15)
+/// for latency-critical Frame/submit/heap threads above spinning title threads.
+pub const FRAME_BOOST_FLAG: u64 = 0x100;
+
 impl Role {
     /// The class this kind of thread is asked for. A frame is late when it is
     /// late, so the threads that make one are interactive; a compile or a
@@ -85,6 +89,12 @@ impl Role {
             Role::Title | Role::Frame => Class::Interactive,
             Role::Shader | Role::Background => Class::Utility,
         }
+    }
+
+    /// Encoded class word sent to `mix_thread.so`: low byte is the pthread QoS
+    /// class, bit `0x100` boosts Mach precedence (+15) for `Role::Frame` only.
+    pub const fn request_word(self) -> u64 {
+        self.class().code() | if matches!(self, Role::Frame) { FRAME_BOOST_FLAG } else { 0 }
     }
 }
 
@@ -105,9 +115,13 @@ pub fn enabled() -> bool {
 /// Call it as the thread's first act: a class asked for after Wine has set a
 /// thread's priority is not given.
 pub fn mark(role: Role) {
-    if enabled() {
-        mark_class(role.class());
+    if !enabled() {
+        return;
     }
+    #[cfg(windows)]
+    native::set_self_with_boost(role.class(), role == Role::Frame);
+    #[cfg(not(windows))]
+    let _ = role;
 }
 
 /// Asks for `class` for the calling thread, when the switch is on.
@@ -116,7 +130,7 @@ pub fn mark_class(class: Class) {
         return;
     }
     #[cfg(windows)]
-    native::set_self(class);
+    native::set_self_with_boost(class, false);
     #[cfg(not(windows))]
     let _ = class;
 }
@@ -132,7 +146,7 @@ mod native {
 
     /// The library's version of the entries and the argument struct, raised
     /// with any change (tools/macos/thread-qos.sh has the same).
-    const ABI: u64 = 1;
+    const ABI: u64 = 2;
 
     /// The library's entries, by their index in `__wine_unix_call_funcs`.
     #[derive(Clone, Copy)]
@@ -247,10 +261,14 @@ mod native {
         }
     }
 
-    /// Asks the calling thread's host for `class`.
-    pub(super) fn set_self(class: Class) {
+    /// Asks the calling thread's host for `class`, optionally boosting Mach
+    /// precedence (bit `0x100`) for latency-critical Frame/submit/heap threads
+    /// without letting spinning title threads preempt them.
+    pub(super) fn set_self_with_boost(class: Class, boost: bool) {
         let Some(library) = library() else { return };
-        let mut args = QosArgs { class: class.code() };
+        let mut args = QosArgs {
+            class: class.code() | if boost { super::FRAME_BOOST_FLAG } else { 0 },
+        };
         // SAFETY: the entry reads and writes this struct.
         let status = unsafe { library.call(Call::Qos, &mut args) };
         let result = args.class as i32;
@@ -310,5 +328,13 @@ mod tests {
         assert_eq!(Class::Interactive.code(), 0x21);
         assert_eq!(Class::Utility.code(), 0x11);
         assert_ne!(Class::Interactive.code(), Class::Utility.code());
+    }
+
+    #[test]
+    fn frame_role_carries_precedence_boost_over_title() {
+        assert_eq!(Role::Frame.request_word(), 0x121);
+        assert_eq!(Role::Title.request_word(), 0x21);
+        assert_eq!(Role::Shader.request_word(), 0x11);
+        assert_eq!(Role::Background.request_word(), 0x11);
     }
 }

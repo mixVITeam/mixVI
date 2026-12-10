@@ -71,8 +71,11 @@ impl Misses {
 
     /// Nothing is kept: a wrap was made or a sweep unnamed a wrap's pages, and
     /// an address one of these answered `Miss` for may be held now.
-    pub(crate) fn clear(&mut self) {
-        self.rows = [(0, 0); MEMO_SLOTS];
+    /// Off, only the ring's rows are cleared: the rest are never read, and a
+    /// full clear is a 32x bigger memset on every wrap a streaming title makes.
+    pub(crate) fn clear(&mut self, memo: bool) {
+        let used = if memo { MEMO_SLOTS } else { RING_MISSES };
+        self.rows[..used].fill((0, 0));
         self.next = 0;
     }
 
@@ -170,7 +173,20 @@ mod tests {
         let mut memo = Misses::new();
         memo.keep(addrs[0], 16, true);
         assert!(memo.probe(addrs[0], 16, true));
-        memo.clear();
+        memo.clear(true);
         assert!(!memo.probe(addrs[0], 16, true));
+    }
+
+    /// Off, a clear still drops every miss the ring kept.
+    #[test]
+    fn a_clear_drops_what_the_ring_kept() {
+        let addrs = spread(RING_MISSES);
+        let mut ring = Misses::new();
+        for &va in &addrs {
+            ring.keep(va, 16, false);
+        }
+        assert!(addrs.iter().all(|&va| ring.probe(va, 16, false)));
+        ring.clear(false);
+        assert!(addrs.iter().all(|&va| !ring.probe(va, 16, false)));
     }
 }

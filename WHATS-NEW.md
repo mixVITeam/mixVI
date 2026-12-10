@@ -14,6 +14,10 @@ The follow-up prebuild recovered five shadow rasterizer states and five depth-st
 
 The texture streamer now frees staging bytes for uploads it skips permanently and keeps the data for any work deferred to the next frame. The five-second report separates CPU staging for loaded and streamed handles. The nine native Metal streaming tests passed under Wine. [Texture staging verification](docs/reproduce-mixvi.md#check-texture-staging-memory)
 
+Offline Metal preparation waits when the archive write queue fills. Two visible runs reused preparation receipts after each cache resolved 28,161 queued records and reported zero skipped archive additions. The mip extent trial reduced texture replacements and CPU staging, while the prison replay had longer gaps and slightly lower FPS. [Visible comparison](docs/reproduce-mixvi.md#streamed-mip-extent-comparison)
+
+The next visible replay rebuilt the five updated lighting shaders and reached the bank teller. Readbacks showed dark faces in the dayroom lighting output and high HDR values at the bank before the final composite. [Lighting replay](docs/reproduce-mixvi.md#lighting-replay-after-the-five-shader-updates)
+
 ## The exception load (7 December 2026)
 
 A profile counted 14.0 M exceptions in 20 threads over 220 s, about 64,000 a second, and could not say what they were. `MIX_EXCEPTION_COUNT=<seconds>` now counts them by code, faulting address and thread, and the answer is one instruction: `clzero`, which the title's six cache-line clear loops run and Rosetta does not have, so each pass is an illegal-instruction exception emulated in the handler. 8.6 M in 300 s in one run, 99% of every exception the process took, in whatever threads were clearing memory. Those loops were already translated to ordinary stores at load, behind a switch; that translation is now on by default (`MIX_NATIVE_CLEAR_LOOPS=0` turns it off), and the same 300 s run takes 0.64 M exceptions instead of 8.6 M: 16.9 to 27.2 fps median, 13.0 to 22.3 low5, with the GPU time unchanged at about 31 ms a frame. [Every Mac problem and fix](docs/macos.md#switches-and-what-they-do)

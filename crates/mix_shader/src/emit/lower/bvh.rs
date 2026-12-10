@@ -47,7 +47,7 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Bin, Cast, V, pred};
+use crate::emit::bitcode::{Bin, Cast, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 use crate::resource::Source;
@@ -241,8 +241,8 @@ impl Lower<'_> {
         let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
         let tail = self.end_guarded(at, &pairs);
         let w: Vec<V> = w.into_iter().chain(tail).collect();
-        let boxes = self.bvh_box(&w, ty, ray);
-        let tri = self.bvh_triangle(&w, ty, ray);
+        let straight_line = (!self.x.mac.bvh_branch_types)
+            .then(|| (self.bvh_box(&w, ty, ray), self.bvh_triangle(&w, ty, ray)));
         let c = self.cur;
         let four = self.s.m.i32(4);
         let six = self.s.m.i32(6);
@@ -250,10 +250,14 @@ impl Lower<'_> {
         let t6 = self.s.m.bin(c, Bin::And, ty, six);
         let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
         let none = self.s.m.i32(INVALID);
-        let result = std::array::from_fn(|k| {
-            let x = self.s.m.select(c, is_box, boxes[k], none);
-            self.s.m.select(c, is_tri, tri[k], x)
-        });
+        let result = if let Some((boxes, triangles)) = straight_line {
+            std::array::from_fn(|k| {
+                let box_or_miss = self.s.m.select(c, is_box, boxes[k], none);
+                self.s.m.select(c, is_tri, triangles[k], box_or_miss)
+            })
+        } else {
+            self.bvh_intersect_by_type(&w, ty, ray, is_tri, is_box, none)
+        };
         use crate::emit::GatherStoreTrace::{PrimaryTraversal, PrimaryWinding};
         if let (Nodes::Raw(address), Some(head)) = (nodes, head) {
             match self.x.mac.gather_store_trace {
@@ -275,6 +279,36 @@ impl Lower<'_> {
             }
         }
         Ok(result)
+    }
+
+    /// Run only the intersection for the lane's node type. Instance and
+    /// procedural nodes take the miss edge without either calculation.
+    fn bvh_intersect_by_type(
+        &mut self, words: &[V], ty: V, ray: &Ray, is_tri: V, is_box: V, miss: V,
+    ) -> [V; 4] {
+        let triangle = self.s.m.new_block();
+        let other = self.s.m.new_block();
+        let box_node = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        self.s.m.terminate(self.cur, Term::CondBr(is_tri, triangle, other));
+        self.s.m.terminate(other, Term::CondBr(is_box, box_node, join));
+
+        self.cur = triangle;
+        let triangles = self.bvh_triangle(words, ty, ray);
+        let triangle_end = self.cur;
+        self.s.m.terminate(triangle_end, Term::Br(join));
+
+        self.cur = box_node;
+        let boxes = self.bvh_box(words, ty, ray);
+        let box_end = self.cur;
+        self.s.m.terminate(box_end, Term::Br(join));
+
+        self.cur = join;
+        std::array::from_fn(|k| {
+            let result = self.s.m.phi(join, self.s.t.i32);
+            self.s.m.set_phi(result, vec![(triangles[k], triangle_end), (boxes[k], box_end), (miss, other)]);
+            result
+        })
     }
 
     fn bvh_trace_location(&mut self, address: V, head: Lookup, ty: V) -> [V; 3] {

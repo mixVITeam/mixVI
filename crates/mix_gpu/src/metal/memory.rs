@@ -709,7 +709,7 @@ impl WrapCacheGuard {
                 for e in &mut c.entries {
                     e.end = 0;
                 }
-                c.misses.clear();
+                c.misses.clear(crate::wrap_memo::on());
             }
             c.active += 1;
         });
@@ -726,7 +726,7 @@ impl Drop for WrapCacheGuard {
                 for e in &mut c.entries {
                     e.end = 0;
                 }
-                c.misses.clear();
+                c.misses.clear(crate::wrap_memo::on());
             }
         });
     }
@@ -932,7 +932,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
             for e in &mut c.entries {
                 e.end = 0;
             }
-            c.misses.clear();
+            c.misses.clear(memo);
         }
         let wrap_epoch = WRAP_EPOCH.load(Ordering::Acquire);
         if c.wrap_epoch != wrap_epoch {
@@ -940,7 +940,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
             // of them answered `Miss` for may be in it now, this batch's own
             // wrap included. Only the misses go; the places still hold.
             c.wrap_epoch = wrap_epoch;
-            c.misses.clear();
+            c.misses.clear(memo);
         }
         let Some(end_need) = va.checked_add(len.max(1)) else {
             return CacheLookup::Unknown;

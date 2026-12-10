@@ -5,9 +5,13 @@
 
 use std::time::{Duration, Instant};
 
+use mix_shader::native;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::*;
+
+#[path = "../../../../tests/fixtures/bvh.rs"]
+mod bvh_fixture;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
@@ -131,6 +135,126 @@ impl Drop for Memory {
     fn drop(&mut self) {
         // SAFETY: our allocation, no longer used.
         unsafe { VirtualFree(self.at.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// Both lowerings run mixed triangle, box and miss lanes through the
+/// production Metal converter and title-memory page table.
+#[test]
+fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
+    use bvh_fixture::{LANES, Rng, case, intersect, native_program};
+    use mix_shader::Container;
+    use mix_shader::emit::{self, Options, root::{ParamKind, Visibility, with_root_signature}};
+    use native::RootType;
+
+    let Some(m) = bridge("bvh_node_type_branches_match_the_cpu_reference_on_metal") else { return };
+    let _pages = pages::pages_held();
+    let input = Memory::new(1 << 16);
+    let output = Memory::new(1 << 16);
+    for mem in [&input, &output] {
+        pages::name_buffer(mem.at as u64, mem.len as u64);
+        memory::wrap(mem.at as usize, mem.len);
+    }
+    let src = memory::translate(input.at as u64, input.len as u64).expect("ray memory");
+    let dst = memory::translate(output.at as u64, output.len as u64).expect("output memory");
+    assert!(src.id.is_some() && dst.id.is_some(), "both wraps must be in the page table");
+    let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("view heap");
+    let (table, addresses) = heap.memory().expect("page table");
+    let uav = (heap.pair_index(dst.id).unwrap() + 1) * 32;
+    let base = input.at as u64;
+    for (wide, memory_operand) in [(false, false), (true, true)] {
+        let native = native_program(wide, memory_operand);
+        let program = mix_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let structured = mix_shader::structure::structure(&program).unwrap();
+        let resources = mix_shader::resource::track(&program, &native.layout, native.stage, Some(&structured)).unwrap();
+        let io = mix_shader::io::raise(&program, &native).unwrap();
+        let mut rng = Rng(if wide { 77 } else { 7 });
+        let mut expected = Vec::with_capacity(LANES);
+        let mut types = [false; 8];
+        for (lane, (node, ty, ray)) in (0..LANES).map(|_| case(&mut rng)).enumerate() {
+            let at = LANES * 16 + 32 * lane;
+            let data = input.words();
+            let ray_words = &mut data[lane * 16..lane * 16 + 13];
+            ray_words[0] = ((at * 4) as u32 >> 3) | ty;
+            ray_words[1] = ray.extent.to_bits();
+            for (words, values) in ray_words[2..11].chunks_exact_mut(3).zip([ray.origin, ray.dir, ray.inv]) {
+                words.copy_from_slice(&values.map(f32::to_bits));
+            }
+            ray_words[11..13].fill(0); // high pointer word and padding
+            data[at..at + node.len()].copy_from_slice(&node);
+            expected.push(intersect(&node, ty, &ray));
+            types[ty as usize] = true;
+        }
+        assert!(types.into_iter().all(|seen| seen), "the dispatch covers every node type");
+        let mut baseline_dxil = Vec::new();
+        for bvh_branch_types in [false, true] {
+            let shader = emit::emit_with(
+                &Container { parts: Vec::new() }, &native, &program, &structured, &io, &resources,
+                Options { host_wave32: true, bvh_branch_types, ..Options::default() },
+            ).expect("translate BVH ray program");
+            if bvh_branch_types {
+                assert_ne!(shader.dxil, baseline_dxil, "the branch option must change the translated shader");
+            } else {
+                baseline_dxil.clone_from(&shader.dxil);
+            }
+            let layout = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
+            let bindings = &layout.stages[0];
+            assert!(shader.memory);
+            let mut values = vec![0; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                values[u.index as usize] = match (u.root, u.slot, u.dword) {
+                    (RootType::Table, 1, 0) => uav,
+                    (RootType::Constants | RootType::Descriptor, 0, 0 | 1) => (base >> (32 * u.dword)) as u32,
+                    (RootType::Descriptor, 0, emit::ROOT_SRV_VIEW) => heap.pair_index(src.id).unwrap(),
+                    (RootType::Descriptor, 0, emit::ROOT_VIEW_OFFSET) => src.wrap_offset as u32,
+                    _ => panic!("unexpected binding {u:?}"),
+                };
+            }
+            let mut arguments = Vec::new();
+            for (i, param) in layout.root.params.iter().enumerate() {
+                let index = Some(i as u32);
+                match param.kind {
+                    ParamKind::Constants { dwords } => {
+                        assert_eq!(dwords as usize, values.len());
+                        arguments.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+                    }
+                    _ => {
+                        let gpu = if index == bindings.memory {
+                            table
+                        } else if index == bindings.memory_dirty {
+                            pages::bitmap().expect("page bitmap")
+                        } else if index == bindings.view_addresses {
+                            addresses
+                        } else if bindings.root_srvs.contains(&(0, i as u32)) {
+                            src.gpu
+                        } else {
+                            panic!("unexpected root parameter {param:?}");
+                        };
+                        arguments.resize(arguments.len().next_multiple_of(8), 0);
+                        arguments.extend(gpu.to_le_bytes());
+                    }
+                }
+            }
+            let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
+            let pipeline = m.compute_pipeline(&container).expect("convert BVH ray program");
+            assert_eq!(pipeline.threads, [LANES as u64, 1, 1]);
+            let words = &mut output.words()[..4 * LANES];
+            words.fill(0xdeadbeef);
+            let mut stream = Stream::default();
+            stream.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+            let serial = m.submit(&mut stream).expect("submit BVH ray program");
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), 0);
+            for (lane, (got, want)) in words.chunks_exact(4).zip(&expected).enumerate() {
+                assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} lane={lane}");
+            }
+            m.release(pipeline.handle);
+        }
+    }
+    drop(heap);
+    for mem in [&input, &output] {
+        memory::unwrap(mem.at as usize, 0);
+        pages::buffer_released(mem.at as u64, mem.len as u64);
     }
 }
 

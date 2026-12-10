@@ -116,6 +116,12 @@ if [ "${MIX_GPU:-}" = metal ]; then
   metal_dll="$metal_root/x86_64-windows/mix_metal.dll"
   metal_so="$metal_root/x86_64-unix/mix_metal.so"
   if [ -z "${MIX_METAL_DLL:-}" ]; then
+    if [ -z "${MIX_METAL_BRIDGE_DIR:-}" ]; then
+      (cd "$repo_root" && sh tools/macos/metal-bridge.sh "$metal_root" tools/macos/gnullvm-cc.sh --ensure) || {
+        echo "play-main-mac.sh: native Metal bridge preparation failed" >&2
+        exit 1
+      }
+    fi
     if [ ! -f "$metal_dll" ] || [ ! -f "$metal_so" ]; then
       echo "play-main-mac.sh: native Metal bridge is missing; build it with: sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh" >&2
       exit 1
@@ -277,8 +283,18 @@ if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 34359738368 ]; then
     d MIX_RENDER_SCALE 0.5
   fi
 fi
-d MIX_ALPHA_LIGHT 0;          d MIX_RAY_SKIP activate,shadow
-d MIX_HALVES_WHOLE_WAVE_LDS 03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a
+# The alpha light volume is cleared only when no ray can hit (no BVH
+# builder), which is what it stands in for (crates/mix_gpu/src/alpha_light.rs).
+# With the builder on, the volume holds the traced light that glass, hair and
+# fog are lit from; clearing it leaves car windows dark and solid.
+case "${MIX_BVH_BUILDER:-}" in
+  1|keep) d MIX_ALPHA_LIGHT 1 ;;
+  *) d MIX_ALPHA_LIGHT 0 ;;
+esac
+d MIX_RAY_SKIP activate,shadow
+# Include larp's 5 core irradiance/cluster/local-light/sky-probe hashes while
+# keeping the hair shadow mask and decal/light-atlas suspects out.
+d MIX_HALVES_WHOLE_WAVE_LDS 03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a,c4183d3cbee28e8e,e4a9f58e3acfcf7b,136986812880cead,8dd8d739047fe557,ce2378e5e8711aad
 d MIX_NULL_PAGE 1
 d MIX_METAL_BC_CASTS 1
 d MIX_NO_DEPTH_WRITE edc1cad8ffb79bc9

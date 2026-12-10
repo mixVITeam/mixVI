@@ -751,13 +751,33 @@ impl MetalHeap {
         // Check region readability with `region_at` (`wrapped_run_end` when
         // `MIX_METAL_SYNC_FAST=1`, otherwise `source_region`).
         let fast = sync_fast_on();
+        // A large heap's walk runs once a frame, so it fans out over rayon's
+        // threads in chunks of `SCAN_CHUNK` slots (whole `slot_locks` stripes).
+        // `mirror` is made for that: it takes the slot's stripe lock and reads
+        // the record again under it, as `sync_ranges_parallel`'s workers
+        // already rely on, and `region_at` keeps no state.
+        const SCAN_CHUNK: u32 = 4096;
+        if self.count >= 2 * SCAN_CHUNK {
+            use rayon::prelude::*;
+            (0..self.count.div_ceil(SCAN_CHUNK)).into_par_iter().for_each(|c| {
+                let first = c * SCAN_CHUNK;
+                self.scan_slots(first, (first + SCAN_CHUNK).min(self.count), start, step, fast);
+            });
+            return;
+        }
+        self.scan_slots(0, self.count, start, step, fast);
+    }
+
+    /// [`MetalHeap::scan`] over slots `first..end`, with its own cursor over
+    /// readable regions.
+    fn scan_slots(&self, first: u32, end: u32, start: u64, step: u64, fast: bool) {
         let mut reg_end = 0u64;
         let mut reg_ok = false;
-        for i in 0..self.count {
+        for i in first..end {
             let at = start + u64::from(i) * step;
             if at >= reg_end {
-                let (end, ok) = region_at(at as usize, fast);
-                reg_end = end as u64;
+                let (region_end, ok) = region_at(at as usize, fast);
+                reg_end = region_end as u64;
                 reg_ok = ok;
             }
             if reg_ok {
@@ -5617,6 +5637,38 @@ mod tests {
     /// refused (its slot keeps the stand-in) rather than going over it: run
     /// jd-13 made and pinned the whole heap, 6.3 GB on an 18 GB Mac
     /// (`MIX_METAL_TEXTURE_CACHE_MB`).
+    #[test]
+    fn a_large_heap_scan_mirrors_every_chunk_edge() {
+        let name = "a_large_heap_scan_mirrors_every_chunk_edge";
+        // Past two 4096-slot chunks, so `scan` takes its parallel walk and
+        // the last chunk is a short one.
+        const SLOTS: u32 = 2 * 4096 + 3;
+        let Some(h) = MetalHeap::new(false, SLOTS) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        crate::metal::texture::reset_for_test();
+        let step = 64u64;
+        let bytes = (u64::from(SLOTS) * step) as usize;
+        // SAFETY: a fresh, zeroed region to hold the heap's records.
+        let start = unsafe {
+            VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        let views = [0, 4095, 4096, 8191, 8192, SLOTS - 1];
+        for &i in &views {
+            let t = crate::resource::test_texture(16, 16, 87, 0);
+            let view = super::super::View::Shader(t as usize, None);
+            super::super::record(start + u64::from(i) * step, view);
+        }
+        h.scan(start, step);
+        let mirrored: Vec<u32> =
+            (0..SLOTS).filter(|&i| h.deferred_at(i) || h.tex_at(i).is_some()).collect();
+        crate::metal::texture::reset_for_test();
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(start as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(mirrored, views, "each recorded slot is mirrored, at every chunk edge");
+    }
+
     #[test]
     fn a_heap_direct_draw_over_a_large_heap_holds_the_copy_cap() {
         use crate::metal::texture::{TEST_CAP, copy_bytes, refused_copies};

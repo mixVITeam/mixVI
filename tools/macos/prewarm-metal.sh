@@ -41,7 +41,7 @@ finish_loading() {
 
 posix_path() {
     case "$1" in
-        /*) printf '%s\n' "$1" ;;
+        /*) printf '%s\n' "$1" | tr '\\\\' '/' ;;
         [zZ]:*) printf '%s\n' "${1#??}" | tr '\\\\' '/' ;;
         [A-Za-z]:*)
             drive=$(printf '%.1s' "$1" | tr '[:upper:]' '[:lower:]')
@@ -148,9 +148,12 @@ profile=$(
         -e '/^MIX_SHOTS=/d; /^MIX_SHOT_TIMES=/d; /^MIX_SHOT_GAME=/d' \
         -e '/^MIX_GIT_COMMIT=/d; /^MIX_GIT_BRANCH=/d; /^MIX_/p'
 )
+archive_prebuild="${MIX_METAL_PREBUILD_ARCHIVE:-1}"
+archive_extension="${MIX_METAL_EXTEND_ARCHIVE:-1}"
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \
-        "$title_path" "$title_version" "$converter_id" "$bridge_id" "$unix_bridge_id" "$host_build" "$profile"
+        "$title_path" "$title_version" "$converter_id" "$bridge_id" "$unix_bridge_id" "$host_build" "$profile" \
+        "$archive_prebuild" "$archive_extension"
     if [ "$rebuild" = 1 ]; then
         # Launcher-only changes can affect what gets prepared even when the
         # Rust executable and bridge are byte-for-byte the same.
@@ -220,10 +223,10 @@ fi
 printf 'Metal prewarm: log at %s\n' "$log" >&2
 start_loading
 status=0
-# Keep offline archive writes in their own set of shards by default. A full
-# rebuild also waits for each addition when the archive write queue fills.
-MIX_METAL_PREBUILD_ARCHIVE="${MIX_METAL_PREBUILD_ARCHIVE:-$rebuild}" \
-    MIX_METAL_EXTEND_ARCHIVE="${MIX_METAL_EXTEND_ARCHIVE:-1}" \
+# Offline preparation waits for every archive addition when the write queue
+# fills. Gameplay can continue to use its asynchronous queue.
+MIX_METAL_PREBUILD_ARCHIVE="$archive_prebuild" \
+    MIX_METAL_EXTEND_ARCHIVE="$archive_extension" \
     "$wine" "$exe" translate "Z:$pack_path" "Z:$title_path" \
     --cache --pipelines >"$log" 2>&1 || status=$?
 summary=$(sed -n '/^pipelines  *[0-9][0-9]* in the pack, .*: [1-9][0-9]* native Metal pipeline states resolved (complete)$/p' "$log")
@@ -240,6 +243,11 @@ fi
 queued=$(sed -n 's/.* of \([0-9][0-9]*\) pipelines to make (100%), .* native Metal states resolved$/\1/p' "$log" | tail -1)
 resolved=$(printf '%s\n' "$summary" | sed -n 's/.*: \([0-9][0-9]*\) native Metal pipeline states resolved (complete)$/\1/p')
 [ "$queued" = "$resolved" ] || fail "prebuild resolved ${resolved:-0} of ${queued:-unknown} queued pipelines"
+lost_entries=$(sed -n '/^mix_metal: prebuild archive queue .*[[:space:]]saturated_skips=[1-9][0-9]*/p; /^mix_metal: prebuild archive queue .*[[:space:]]rescue_dropped=[1-9][0-9]*/p' "$log")
+if [ -n "$lost_entries" ]; then
+    printf '%s\n' "$lost_entries" >&2
+    fail 'prebuild could not save every queued Metal pipeline'
+fi
 shader_dir=$(sed -n 's/^cache  *\(.*\) ([0-9][0-9]* MB)$/\1/p' "$log")
 [ -n "$shader_dir" ] || fail 'prebuild did not report its shader-cache directory'
 shader_dir=$(posix_path "$shader_dir")

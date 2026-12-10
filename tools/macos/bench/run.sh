@@ -24,6 +24,7 @@
 # Rules this script exists to enforce:
 #   * one game process at a time, through `/usr/bin/lockf` on
 #     ~/Library/Caches/mix-macos/game.lock (a queued run waits, it never fails);
+#   * `--set MIX_PREWARM=1` prepares the same profile before the timer starts;
 #   * the switches are scrubbed to a known set, so a stray export cannot make one
 #     arm differ in more than the switch it means to compare;
 #   * the header (commit, dirty flag, every live MIX_*, chip, macOS, cache
@@ -165,6 +166,15 @@ gptk="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
     "$HOME/Library/Caches/mix-macos/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/Info.plist" \
     2>/dev/null || echo -)"
 metal_cache="${MIX_METAL_CACHE:-$HOME/Library/Caches/mixVI/Radicle}"
+if [ "$print_only" = 0 ] && [ "${MIX_PREWARM:-0}" = 1 ]; then
+    echo "run.sh: preparing the cache before timing, log at $out/preparation.log" >&2
+    if ! MIX_PREWARM_LOG_FILE="$out/preparation.log" /usr/bin/lockf -k "$lock" \
+        "$repo/tools/macos/play-main-mac.sh" --prepare "$exe" ${extra[@]+"${extra[@]}"} \
+        >"$out/preparation-runner.log" 2>&1; then
+        tail -n 12 "$out/preparation-runner.log" >&2
+        exit 1
+    fi
+fi
 cache_state() {
     [ -d "$1" ] || { echo "-"; return; }
     printf '%s MiB in %s files, newest %s' \

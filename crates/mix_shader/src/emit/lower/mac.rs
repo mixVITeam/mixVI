@@ -217,6 +217,8 @@ pub(crate) struct Mac {
     /// structures are never built here (the builder held back): its walks
     /// then end at the root instead of in whatever lies in that memory.
     pub bvh_miss: bool,
+    /// Skip the unused intersection calculation for each BVH node type.
+    pub bvh_branch_types: bool,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
     /// (`emit::Options::descriptor_as_data`, [`Lower::view_addresses`],

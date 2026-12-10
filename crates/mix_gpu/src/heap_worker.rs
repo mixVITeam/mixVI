@@ -411,7 +411,7 @@ pub(crate) fn kick(heap: &Heap) -> bool {
         match std::thread::Builder::new()
             .name("mix-heap".into())
             .spawn(move || {
-                mix_core::thread_qos::mark(mix_core::thread_qos::Role::Background);
+                mix_core::thread_qos::mark(mix_core::thread_qos::Role::Frame);
                 worker()
             })
         {

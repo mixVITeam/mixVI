@@ -809,13 +809,16 @@ impl State {
         self.mac.dead_zones(&mut pads);
         // A pad has sent a real input on this poll.
         let pad_used = pads.iter().flatten().any(used);
-        // macOS port: the pointer. Esc frees it, so the pause menu has one;
-        // losing the window's focus frees it; a click in the window takes it
-        // back. Off it, no motion reaches the view.
+        // macOS port: the pointer. Esc / P / controller Menu or a 2D menu
+        // frame frees it so settings & pause stay unlocked; losing the
+        // window's focus frees it; a click in gameplay takes it back.
         let focused = mouse.is_some();
         let Motion { dx, dy, mut buttons } = mouse.unwrap_or_default();
-        let esc = keys.iter().any(|key| key.virtual_key == 0x1B);
+        let release_key = keys.iter().any(|key| key.virtual_key == 0x1B || key.virtual_key == 0x50)
+            || pads.iter().flatten().any(|pad| pad.buttons & MENU != 0);
         let click = buttons.iter().any(|b| b.virtual_key == keys::LEFT_BUTTON);
+        let (frames, draws) = mix_gpu::queue::last_presented();
+        let in_menu = frames > 0 && draws < 150;
         // macOS port: while a route runs (`MIX_INPUT_SCRIPT`) the pointer
         // is freed and never taken — asked off the focus, `Pointer::step` lets
         // it go and waits for a click to take it back — so the window does not
@@ -824,9 +827,9 @@ impl State {
         let scripted_run = script.is_some();
         // The console layout has no mouse: the pointer stays the window's.
         let step = if scripted_run {
-            self.pointer.step(false, false, false)
+            self.pointer.step(false, false, false, false)
         } else if self.keys.pc() {
-            self.pointer.step(focused, esc, click)
+            self.pointer.step(focused, release_key, click, in_menu)
         } else {
             mouse::Step::Nothing
         };

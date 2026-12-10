@@ -970,6 +970,9 @@ pub struct Options {
     /// 24a479d3, `MIX_BVH_MISS`). For hosts where the title's
     /// structures are never built. The shader cache keys on it. Mac.
     pub bvh_miss: bool,
+    /// Evaluate only the BVH intersection used by the current node type.
+    /// Off until measured on Metal. The shader cache keys on it.
+    pub bvh_branch_types: bool,
     /// A descriptor's dwords the program only reads as numbers come from
     /// the descriptor's source instead of stopping it at the first dword
     /// the source cannot answer (`lower::mac`, "Descriptor dwords read as
@@ -1857,6 +1860,7 @@ fn emit_form_with(
             f16_host: options.f16_host,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
+            bvh_branch_types: options.bvh_branch_types,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,

@@ -48,16 +48,19 @@ pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
             // use comes from go, behind this one's open. A rebuilt translator
             // starts a folder of its own and translates every shader into it
             // again, so a few rebuilds hold gigabytes of entries nothing reads.
+            // Off unless `MIX_SHADER_CACHE_PRUNE=1`: another build may still be
+            // running from one of those folders, or `MIX_SHADER_CACHE_REUSE`
+            // may read them in a later run.
             let mut keep = vec![name];
             keep.extend(reuse::looked_in());
-            let _ = std::thread::Builder::new()
+            let _ = crate::switch::on("MIX_SHADER_CACHE_PRUNE").then(|| std::thread::Builder::new()
                 .name("mix cache prune".into())
                 .spawn(move || {
                     let gone = crate::cache_folder::prune_folders(&root, &keep);
                     if gone != 0 {
                         tracing::info!(gone, "shader cache: earlier translators' folders pruned");
                     }
-                });
+                }));
             let _ = CACHE.set(cache);
             Some(dir)
         }
@@ -552,6 +555,15 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
+    // A control-flow variant must not reuse the straight-line shader.
+    let key = if options.bvh_branch_types {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"bvh branch types");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the LDS order across loop rounds (`MIX_HALVES_LDS_ROUNDS=1`);
     // off, it adds nothing.
     let key = if options.lds_rounds {
@@ -930,6 +942,7 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
+        bvh_branch_types: crate::switch::on("MIX_BVH_BRANCH_TYPES"),
         lds_rounds: crate::mac_switches::lds_rounds(),
         // A first-lane read under a narrowed EXEC answers that EXEC's first
         // lane (`MIX_FIRST_LANE_EXACT=0` keeps the host wave's).
@@ -1628,6 +1641,13 @@ mod tests {
         let on = mix_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    #[test]
+    fn the_cache_separates_the_bvh_branch_variant() {
+        let baseline = mix_shader::emit::Options::default();
+        let branching = mix_shader::emit::Options { bvh_branch_types: true, ..baseline };
+        assert_ne!(translation_build(baseline), translation_build(branching));
     }
 
     /// `MIX_DESCRIPTOR_AS_DATA` changes the translation, so the cache

@@ -239,8 +239,9 @@ impl Pointer {
         self.captured
     }
 
-    /// One poll: the window's focus, Esc held, a click in the window.
-    pub(super) fn step(&mut self, focused: bool, esc: bool, click: bool) -> Step {
+    /// One poll: the window's focus, a release key (Esc/P/Menu), a click in
+    /// the window, and whether a 2D menu screen is active.
+    pub(super) fn step(&mut self, focused: bool, esc: bool, click: bool, in_menu: bool) -> Step {
         if !focused {
             let step = self.let_go();
             // A window that had the focus and lost it waits for a click; one
@@ -250,7 +251,7 @@ impl Pointer {
             return step;
         }
         self.focused = true;
-        if esc {
+        if in_menu || esc {
             self.waiting = true;
             return self.let_go();
         }
@@ -363,9 +364,9 @@ mod tests {
     fn the_pointer_is_taken_when_the_window_gets_the_focus() {
         let mut pointer = Pointer::default();
         assert!(!pointer.captured());
-        assert_eq!(pointer.step(true, false, false), Step::Take);
+        assert_eq!(pointer.step(true, false, false, false), Step::Take);
         assert!(pointer.captured());
-        assert_eq!(pointer.step(true, false, false), Step::Nothing);
+        assert_eq!(pointer.step(true, false, false, false), Step::Nothing);
         assert!(pointer.captured());
     }
 
@@ -374,14 +375,32 @@ mod tests {
     #[test]
     fn esc_frees_the_pointer_until_a_click_takes_it_back() {
         let mut pointer = Pointer::default();
-        assert_eq!(pointer.step(true, false, false), Step::Take);
-        assert_eq!(pointer.step(true, true, false), Step::LetGo);
+        assert_eq!(pointer.step(true, false, false, false), Step::Take);
+        assert_eq!(pointer.step(true, true, false, false), Step::LetGo);
         assert!(!pointer.captured());
         // Esc held: nothing more.
-        assert_eq!(pointer.step(true, true, false), Step::Nothing);
-        assert_eq!(pointer.step(true, false, false), Step::Nothing);
+        assert_eq!(pointer.step(true, true, false, false), Step::Nothing);
+        assert_eq!(pointer.step(true, false, false, false), Step::Nothing);
         // Only a click brings it back.
-        assert_eq!(pointer.step(true, false, true), Step::Take);
+        assert_eq!(pointer.step(true, false, true, false), Step::Take);
+        assert!(pointer.captured());
+    }
+
+    /// While a 2D pause or settings menu is open, clicking must not recapture
+    /// the pointer; leaving the menu waits for a click back in gameplay.
+    #[test]
+    fn menu_keeps_the_pointer_free_on_clicks() {
+        let mut pointer = Pointer::default();
+        assert_eq!(pointer.step(true, false, false, false), Step::Take);
+        // Entering pause/settings releases the pointer immediately.
+        assert_eq!(pointer.step(true, false, false, true), Step::LetGo);
+        assert!(!pointer.captured());
+        // Clicking inside settings leaves the pointer unlocked.
+        assert_eq!(pointer.step(true, false, true, true), Step::Nothing);
+        assert!(!pointer.captured());
+        // Exiting menu leaves it free until a click in gameplay takes it back.
+        assert_eq!(pointer.step(true, false, false, false), Step::Nothing);
+        assert_eq!(pointer.step(true, false, true, false), Step::Take);
         assert!(pointer.captured());
     }
 
@@ -390,14 +409,14 @@ mod tests {
     #[test]
     fn losing_the_focus_frees_the_pointer_until_a_click_takes_it_back() {
         let mut pointer = Pointer::default();
-        assert_eq!(pointer.step(true, false, false), Step::Take);
-        assert_eq!(pointer.step(false, false, false), Step::LetGo);
-        assert_eq!(pointer.step(true, false, false), Step::Nothing);
-        assert_eq!(pointer.step(true, false, true), Step::Take);
+        assert_eq!(pointer.step(true, false, false, false), Step::Take);
+        assert_eq!(pointer.step(false, false, false, false), Step::LetGo);
+        assert_eq!(pointer.step(true, false, false, false), Step::Nothing);
+        assert_eq!(pointer.step(true, false, true, false), Step::Take);
         // A window that never had the focus takes it as it comes.
         let mut fresh = Pointer::default();
-        assert_eq!(fresh.step(false, false, false), Step::Nothing);
-        assert_eq!(fresh.step(true, false, false), Step::Take);
+        assert_eq!(fresh.step(false, false, false, false), Step::Nothing);
+        assert_eq!(fresh.step(true, false, false, false), Step::Take);
     }
 
     /// The accumulator: motion adds up until the title reads it.
