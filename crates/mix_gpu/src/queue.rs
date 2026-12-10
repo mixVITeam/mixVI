@@ -404,7 +404,7 @@ fn read_value(address: u64, bytes: u8) -> Option<u64> {
 /// A queue's type, for logs (0 graphics, 2 compute, 3 copy). Titles do not
 /// release queues that hold work.
 #[cfg(windows)]
-fn kind(queue: usize) -> u32 {
+pub(crate) fn kind(queue: usize) -> u32 {
     self::queue(queue as This).kind
 }
 

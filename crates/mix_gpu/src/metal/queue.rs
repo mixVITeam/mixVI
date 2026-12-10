@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::asyncq;
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
@@ -126,6 +127,10 @@ enum SubmitJob {
         /// burst, cut smaller than the burst's body, so the worker must not
         /// merge the next buffer into it and make it large again.
         head: bool,
+        /// The class of the title queue the piece came from
+        /// ([`asyncq`]): counted, and with `MIX_METAL_ASYNC_QUEUE=1` given a
+        /// command queue of its own.
+        queue: u8,
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
         /// Boxed: an `Owed` is 280 bytes, and the queue holds one enum per
@@ -587,6 +592,13 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
 
+/// The class of the title queue `queue` ([`asyncq`]), `queue` being a COM
+/// queue object as [`Held`] keys its work: the compute queue's own class, else
+/// the main queue's.
+fn queue_class(queue: usize) -> u8 {
+    asyncq::class(crate::queue::kind(queue))
+}
+
 /// Memory reads by held work's waits since the last frame summary.
 static READS: AtomicU64 = AtomicU64::new(0);
 
@@ -754,7 +766,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
     let _at = stall_watch::enter(Site::Pump);
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, head: bool| {
+    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, head: bool, queue: u8| {
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
@@ -823,12 +835,12 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, head, words: batch_words, keep_bytes, owed: Box::new(o) });
+        enqueue_submit(SubmitJob::Batch { seq: 0, head, queue, words: batch_words, keep_bytes, owed: Box::new(o) });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `mix metal submit`
     // encodes the rest in parallel, without over-splitting into tiny CBs.
-    let submit_batch = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_batch = |items: Vec<(Arc<Segment>, bool)>, queue: u8| {
         const FIRST_MAX_SEGS: usize = 16;
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
@@ -862,7 +874,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             let full = early
                 .is_some_and(|early| early.full(non_empty, crate::metal_early::estimate_us(words, 0)));
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words || full) {
-                submit_chunk(std::mem::take(&mut chunk), first && head_cut);
+                submit_chunk(std::mem::take(&mut chunk), first && head_cut, queue);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -874,17 +886,27 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk, first && head_cut);
+            submit_chunk(chunk, first && head_cut, queue);
         }
     };
-    let mut run = |_queue: usize, segments: Vec<Arc<Segment>>| {
+    let mut run = |queue: usize, segments: Vec<Arc<Segment>>| {
+        // `MIX_METAL_STATS=1`: what each of the title's queues submits
+        // (`asyncq`), which is what a second Metal command queue would carry.
+        let class = queue_class(queue);
+        asyncq::note(class, asyncq::Count::Pieces);
+        asyncq::note_by(class, asyncq::Count::Segments, segments.len() as u64);
         // Order separate command-list segments when concatenated into one
         // Metal command buffer (a no-op unless the previous segment ended in
         // dirty compute work, needed under concurrent compute encoders).
-        submit_batch(segments.into_iter().map(|s| (s, true)).collect());
+        submit_batch(segments.into_iter().map(|s| (s, true)).collect(), class);
     };
-    let mut run_joined = |_queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
-        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect());
+    let mut run_joined = |queue: Option<usize>, segments: Vec<(Arc<Segment>, bool)>| {
+        // A piece joined across queues is one command buffer, so it is main
+        // queue work whatever queues made it up.
+        let class = queue.map_or(asyncq::MAIN, queue_class);
+        asyncq::note(class, asyncq::Count::Pieces);
+        asyncq::note_by(class, asyncq::Count::Segments, segments.len() as u64);
+        submit_batch(segments.into_iter().map(|(s, _)| (s, true)).collect(), class);
     };
     let leaves = |s: &Arc<Segment>, wait: &crate::hold::ValueWait| -> Option<Option<bool>> {
         let &(at, what, bytes) = s.after.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64))?;
@@ -921,6 +943,9 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             run: &mut run_joined,
         }),
     });
+    for (queue, _) in &done.waited {
+        asyncq::note(queue_class(*queue), asyncq::Count::Waited);
+    }
     for (cut, count) in [
         (Cut::Pieces, done.pieces),
         (Cut::Segments, done.segments),
@@ -992,9 +1017,11 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
         let _at = stall_watch::enter(Site::State);
         state()
     };
+    let class = queue_class(queue as usize);
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
             let waits = segment.waits.clone();
+            asyncq::note_by(class, asyncq::Count::ValueWaits, waits.len() as u64);
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
     }
@@ -1493,6 +1520,7 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     crate::fence::note_submitted(fence, value);
     let mut s = state();
     note(Cut::Signals as usize);
+    crate::fence::note_signal_queue(fence, queue_class(queue as usize));
     if s.held.holds_work(queue as usize) {
         crate::fence::keep(fence);
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
@@ -1509,6 +1537,19 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
         return;
     }
     complete();
+    let class = queue_class(queue as usize);
+    asyncq::note(class, asyncq::Count::FenceWaits);
+    // A `Wait` for a value another class signals: with one command queue the
+    // commit order is what orders it. Where an in-flight Signal meets it the
+    // CPU did not even wait for the signaller, so nothing but that order did
+    // (`pending_fence_value`, below).
+    let signaller = crate::fence::signal_queue(fence);
+    if asyncq::crosses(signaller, class) {
+        asyncq::note(signaller, asyncq::Count::FenceCross);
+        if pending_fence_value(fence as usize) >= value {
+            asyncq::note(signaller, asyncq::Count::FenceInFlight);
+        }
+    }
     let mut s = state();
     s.held.push(queue as usize, Item::FenceWait(fence as usize, value));
     pump(&mut s, Cut::Wait);
@@ -1537,6 +1578,7 @@ pub(crate) fn hold(queue: This, segment: Arc<Segment>) {
     workers();
     let mut s = state();
     let waits = segment.waits.clone();
+    asyncq::note_by(queue_class(queue as usize), asyncq::Count::ValueWaits, waits.len() as u64);
     s.held.push(queue as usize, Item::Segment(segment, waits));
     pump(&mut s, Cut::Execute);
 }
@@ -1576,6 +1618,8 @@ enum EncodeJob {
     Batch {
         cb_handle: u64,
         serial: u64,
+        /// The class of the title queue the piece came from ([`asyncq`]).
+        queue: u8,
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
     },
@@ -1644,8 +1688,8 @@ fn workers() {
                         };
                         let enc_t0 = std::time::Instant::now();
                         match job {
-                            EncodeJob::Batch { cb_handle, serial, words, keep_bytes } => {
-                                if let Err(bad) = m.submit_words_enqueued(&words, cb_handle, serial)
+                            EncodeJob::Batch { cb_handle, serial, queue, words, keep_bytes } => {
+                                if let Err(bad) = m.submit_words_enqueued_on(&words, cb_handle, serial, queue)
                                     && STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0
                                 {
                                     tracing::error!(word = bad, "metal: a recorded stream did not decode");
@@ -1657,6 +1701,8 @@ fn workers() {
                                 // A prelude's own small stream: the same
                                 // decision as a batch's (`crate::encfence`).
                                 crate::encfence::annotate(words);
+                                // Uploads and detiles are the main queue's work
+                                // ([`upload_viewed`]): never a class of their own.
                                 if let Err(bad) = m.submit_words_enqueued(words, cb_handle, serial)
                                     && STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0
                                 {
@@ -1708,9 +1754,9 @@ fn workers() {
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
                         SubmitJob::Uploads { seq: up_seq, mut stream, staging }
-                            if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
+                            if matches!(q.front(), Some(SubmitJob::Batch { words, queue: asyncq::MAIN, .. }) if !words.is_empty()) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, head: _, words, keep_bytes, mut owed }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch { seq: b_seq, head: _, queue, words, keep_bytes, mut owed }) = q.pop_front() else {
                                 unreachable!()
                             };
                             let up = stream.sealed();
@@ -1719,11 +1765,11 @@ fn workers() {
                             combined.push(super::Stream::BARRIER_WORD);
                             combined.extend_from_slice(&words);
                             owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), head: false, words: combined, keep_bytes, owed }
+                            SubmitJob::Batch { seq: up_seq.max(b_seq), head: false, queue, words: combined, keep_bytes, owed }
                         }
                         other => other,
                     };
-                    if let SubmitJob::Batch { ref mut seq, head, ref mut words, ref mut keep_bytes, ref mut owed } = job
+                    if let SubmitJob::Batch { ref mut seq, head, queue, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
                         // `MIX_METAL_EARLY_COMMIT=1`: stop merging into a
@@ -1746,10 +1792,12 @@ fn workers() {
                             }
                             if matches!(
                                 q.front(),
-                                Some(SubmitJob::Batch { words: next, .. })
-                                    if !next.is_empty() && words.len() + next.len() <= max_merged_words
+                                Some(SubmitJob::Batch { words: next, queue: next_queue, .. })
+                                    if *next_queue == queue
+                                        && !next.is_empty()
+                                        && words.len() + next.len() <= max_merged_words
                             ) {
-                                let Some(SubmitJob::Batch { seq: next_seq, head: _, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
+                                let Some(SubmitJob::Batch { seq: next_seq, head: _, queue: _, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                     q.pop_front()
                                 else {
                                     unreachable!()
@@ -1793,7 +1841,7 @@ fn workers() {
                 };
                 SUBMIT_PHASE.store(job.phase(), Ordering::Relaxed);
                 match job {
-                    SubmitJob::Batch { seq, head: _, words, keep_bytes, owed } => {
+                    SubmitJob::Batch { seq, head: _, queue, words, keep_bytes, owed } => {
                         if words.is_empty() {
                             let ordered = order_completion();
                             let (pay_now, last) = {
@@ -1817,7 +1865,7 @@ fn workers() {
                             }
                             continue;
                         }
-                        if parallel && let Some((cb_handle, serial)) = m.begin_submit() {
+                        if parallel && let Some((cb_handle, serial)) = m.begin_submit_on(queue) {
                             for (index, segment) in owed.segments.iter().enumerate() {
                                 if segment.preskin_trace_id != 0 {
                                     tracing::info!(seq, serial, index, segment = segment.preskin_trace_id,
@@ -1833,12 +1881,12 @@ fn workers() {
                                 OWING.notify_one();
                             }
                             record_committed_token(seq, serial);
-                            dispatch_encode(EncodeJob::Batch { cb_handle, serial, words, keep_bytes });
+                            dispatch_encode(EncodeJob::Batch { cb_handle, serial, queue, words, keep_bytes });
                             continue;
                         }
                         let enc_t0 = std::time::Instant::now();
                         let _enc = stall_watch::enter(Site::Encode);
-                        let res = m.submit_words(&words);
+                        let res = m.submit_words(&words, queue);
                         drop(_enc);
                         let encoded_ns = enc_t0.elapsed().as_nanos() as u64;
                         ENCODE_NS.fetch_add(encoded_ns, Ordering::Relaxed);

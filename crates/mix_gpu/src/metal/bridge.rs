@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 27;
+pub(crate) const ABI: u64 = 28;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -379,11 +379,18 @@ pub(crate) struct SubmitArgs {
     pub(crate) serial: u64,
     pub(crate) bad: u64,
     pub(crate) cb_handle: u64,
+    /// The class of the title queue this submission came from
+    /// (`crate::metal::asyncq`): the library counts it, and with
+    /// `MIX_METAL_ASYNC_QUEUE=1` gives it a command queue of its own.
+    pub(crate) queue: u64,
 }
 
 #[repr(C)]
 #[derive(Default)]
 pub(crate) struct BeginSubmitArgs {
+    /// The class of the title queue this submission comes from
+    /// (`crate::metal::asyncq`).
+    pub(crate) queue: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) serial: u64,

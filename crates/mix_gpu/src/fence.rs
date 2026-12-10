@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -42,6 +42,10 @@ struct Fence {
     /// Events to set once the value reaches theirs (handles as integers),
     /// and since when.
     waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+    /// mac: the class of the title queue that last signalled it
+    /// (`crate::metal::asyncq`), which is what says whether a `Wait` for it on
+    /// another queue crossed between the title's queues.
+    signal_queue: AtomicU32,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -63,6 +67,7 @@ pub(crate) extern "system" fn create(
         submitted: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        signal_queue: AtomicU32::new(0),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -159,6 +164,20 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
 /// or an older one, `N-1`).
 pub(crate) fn note_submitted(this: This, value: u64) {
     fence(this).submitted.fetch_max(value, Ordering::Relaxed);
+}
+
+/// mac: notes the class of the title queue that signals this fence
+/// (`crate::metal::asyncq`; 0 is the main queue, where the D3D12 path
+/// signals everything).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn note_signal_queue(this: This, queue: u8) {
+    fence(this).signal_queue.store(u32::from(queue), Ordering::Relaxed);
+}
+
+/// mac: the class of the queue that last signalled this fence.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn signal_queue(this: This) -> u8 {
+    fence(this).signal_queue.load(Ordering::Relaxed) as u8
 }
 
 /// Events the title waited on for a fence value, and their summed waits in

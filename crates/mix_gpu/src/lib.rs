@@ -217,6 +217,10 @@ pub(crate) mod encode_state;
 mod memory;
 #[cfg(windows)]
 pub(crate) mod metal;
+/// mac: which of the title's queues a submission came from, and what crossed
+/// between them (`MIX_METAL_STATS=1`, `crate::metal`); plain std, so its
+/// rules' tests run anywhere.
+pub(crate) mod asyncq;
 /// mac: how much of the title's memory stays in the GPU's reach
 /// (`crate::metal`'s residency set); plain std, so its rules' tests run
 /// anywhere.

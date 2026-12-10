@@ -74,7 +74,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -687,6 +687,14 @@ static u64 now_ns(void)
 // Opt-in GPU stream profiler (`MIX_METAL_STATS=1`): summarizes per-frame
 // Metal encoder/draw/dispatch/barrier/residency counts every ~5 s on stderr.
 static int metal_stats = -1;
+// The classes of the title's queue a submission names
+// (`crates/mix_gpu/src/metal/asyncq.rs`): the main queue, and the compute
+// queue, whose work `MIX_METAL_ASYNC_QUEUE=1` gives a command queue of its own.
+enum { MQ_MAIN = 0, MQ_COMPUTE = 1, MQ_CLASSES = 2 };
+
+// The class of one submission, and the only two there are.
+static int mq_class(u64 queue) { return queue == MQ_COMPUTE ? MQ_COMPUTE : MQ_MAIN; }
+
 struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
     u64 compute_enc, render_enc, blit_enc;
@@ -696,6 +704,13 @@ struct stream_stats {
     u64 inline_copy, inline_fill;
     u64 fence_kept, fence_skipped, fence_first;
     u64 t_lock_ns, t_scratch_ns, t_enc_ns, t_res_ns, t_com_ns;
+    // The same census per class of the title's queue (`submit_args::queue`):
+    // MQ_MAIN is the graphics queue and everything else the title submits to,
+    // MQ_COMPUTE its compute queue. What a second Metal command queue would
+    // carry, against what stays on the one there is.
+    u64 q_cbs[MQ_CLASSES], q_words[MQ_CLASSES], q_disp[MQ_CLASSES], q_draw[MQ_CLASSES], q_mesh[MQ_CLASSES];
+    u64 q_barc[MQ_CLASSES], q_barr[MQ_CLASSES];
+    u64 q_cenc[MQ_CLASSES], q_renc[MQ_CLASSES], q_benc[MQ_CLASSES];
     u64 last_report_ns;
 };
 static struct stream_stats gstats;
@@ -1049,6 +1064,24 @@ static void stats_maybe_report_locked(void)
             atomic_exchange(&fg_2nd_shown, 0),
             late_mean, late_worst,
             atomic_exchange(&fg_repeat_shown, 0), conf_mean_pct);
+    // The same window's census by the class of the title's queue each command
+    // buffer came from (`crates/mix_gpu/src/metal/asyncq.rs`): the graphics
+    // queue's work, and the compute queue's, which `MIX_METAL_ASYNC_QUEUE=1`
+    // gives a command queue of its own. A class with no work still prints: a
+    // run with no compute submissions is what says the title has none here.
+    fprintf(stderr,
+            "mix_metal: stats/frame q(g: cb=%.1f disp=%.1f draw=%.1f mesh=%.1f bar(c=%.1f r=%.1f) enc(c=%.1f r=%.1f b=%.1f) words=%.0f) "
+            "q(c: cb=%.1f disp=%.1f draw=%.1f mesh=%.1f bar(c=%.1f r=%.1f) enc(c=%.1f r=%.1f b=%.1f) words=%.0f)\n",
+            gstats.q_cbs[MQ_MAIN] / f, gstats.q_disp[MQ_MAIN] / f,
+            gstats.q_draw[MQ_MAIN] / f, gstats.q_mesh[MQ_MAIN] / f,
+            gstats.q_barc[MQ_MAIN] / f, gstats.q_barr[MQ_MAIN] / f,
+            gstats.q_cenc[MQ_MAIN] / f, gstats.q_renc[MQ_MAIN] / f, gstats.q_benc[MQ_MAIN] / f,
+            gstats.q_words[MQ_MAIN] / f,
+            gstats.q_cbs[MQ_COMPUTE] / f, gstats.q_disp[MQ_COMPUTE] / f,
+            gstats.q_draw[MQ_COMPUTE] / f, gstats.q_mesh[MQ_COMPUTE] / f,
+            gstats.q_barc[MQ_COMPUTE] / f, gstats.q_barr[MQ_COMPUTE] / f,
+            gstats.q_cenc[MQ_COMPUTE] / f, gstats.q_renc[MQ_COMPUTE] / f, gstats.q_benc[MQ_COMPUTE] / f,
+            gstats.q_words[MQ_COMPUTE] / f);
     pt_report(f);
     memset(&gstats, 0, sizeof(gstats));
     gstats.last_report_ns = now;
@@ -5659,8 +5692,12 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad, cb_handle; };
-struct begin_submit_args { u64 ok, handle, serial; };
+// `queue` is the class of the title queue the work came from
+// (crates/mix_gpu/src/metal/asyncq.rs): 0 the main queue, 1 the compute queue.
+// Counted under `MIX_METAL_STATS=1`; with `MIX_METAL_ASYNC_QUEUE=1` class 1
+// gets a command queue of its own.
+struct submit_args { u64 stream, words, ok, serial, bad, cb_handle, queue; };
+struct begin_submit_args { u64 queue, ok, handle, serial; };
 
 static NTSTATUS begin_submit(void *p)
 {
@@ -7306,6 +7343,19 @@ static NTSTATUS submit(void *p)
             gstats.fence_kept += st_fence_kept;
             gstats.fence_skipped += st_fence_skipped;
             gstats.fence_first += st_fence_first;
+            // The same, by the class of the title's queue the buffer is for:
+            // what a second command queue would run and what would stay.
+            int mq = mq_class(a->queue);
+            gstats.q_cbs[mq]++;
+            gstats.q_words[mq] += a->words;
+            gstats.q_disp[mq] += st_disp;
+            gstats.q_draw[mq] += st_draw;
+            gstats.q_mesh[mq] += st_mesh;
+            gstats.q_barc[mq] += st_bc;
+            gstats.q_barr[mq] += st_br;
+            gstats.q_cenc[mq] += st_cenc;
+            gstats.q_renc[mq] += st_renc;
+            gstats.q_benc[mq] += st_benc;
         }
         [commands encodeSignalEvent:chain_event value:serial];
         [commands encodeSignalEvent:event value:serial];
