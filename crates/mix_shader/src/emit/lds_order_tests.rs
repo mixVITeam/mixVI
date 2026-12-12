@@ -39,6 +39,7 @@ const ORDER: Mac = Mac {
     bvh_branch_types: false,
     bvh_order_box_slabs: false,
     bvh_single_tail_load: false,
+    pixel_class_ranges: false,
     lds_rounds: false,
     descriptor_as_data: false,
     first_lane_exact: false,

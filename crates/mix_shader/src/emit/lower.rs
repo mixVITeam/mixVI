@@ -54,6 +54,7 @@ pub(crate) mod lds_rounds;
 mod mac;
 mod mesh;
 mod paired;
+mod pixel_class;
 mod quad_swap;
 pub(crate) mod sample_mask;
 mod thread_counts;
@@ -8919,7 +8920,7 @@ impl<'a> Lower<'a> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
-            "f32" | "f16" if op == "class" => {
+            "f32" | "f16" if op == "class" => 'class: {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
                 let f16 = ty == "f16";
@@ -8942,6 +8943,12 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                if !f16 && self.x.mac.pixel_class_ranges && self.x.native.stage == HwStage::Ps
+                    && let Some(bits) = self.s.m.int_value(mask)
+                    && let Some(test) = pixel_class::emit(&mut self.s.m, c, x, bits as u32)
+                {
+                    break 'class test;
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)

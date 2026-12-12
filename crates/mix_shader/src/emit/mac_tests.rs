@@ -144,6 +144,7 @@ const EARLY: Mac = Mac {
     bvh_branch_types: false,
     bvh_order_box_slabs: false,
     bvh_single_tail_load: false,
+    pixel_class_ranges: false,
     lds_rounds: false,
     descriptor_as_data: false,
     first_lane_exact: false,
@@ -333,6 +334,7 @@ const WRITERS: Mac = Mac {
     bvh_branch_types: false,
     bvh_order_box_slabs: false,
     bvh_single_tail_load: false,
+    pixel_class_ranges: false,
     lds_rounds: false,
     descriptor_as_data: false,
     first_lane_exact: false,
@@ -768,4 +770,29 @@ fn many_lanes_in_random_order_leave_the_maximum() {
             );
         }
     }
+}
+
+#[test]
+fn pixel_class_ranges_shorten_a_position_nan_test() {
+    // v_cmp_class_f32 s6, v0, 3 followed by v_cndmask_b32 v0, 0, 1, s6.
+    let mut words = vec![0xd488_0006, 256 | (131 << 9), 0xd501_0000, 128 | (129 << 9) | (6 << 18)];
+    words.extend_from_slice(&colour()[1..]);
+    let native = pixel(&words, 0, 1 << 8);
+    let mut position = element("SV_Position", 3, 9, Some(0), 4);
+    position.interp = 4;
+    let input = container::signature(&[position], true);
+    let output = container::signature(&[target()], false);
+    let bytes = crate::dxbc::build(&[(FourCC::ISG1, &input), (FourCC::OSG1, &output)]);
+    let c = Container::parse(&bytes).unwrap();
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let emit = |options| emit_with(&c, &native, &p, &st, &io, &res, options).unwrap();
+    let baseline = emit(Options::default());
+    let trial = emit(Options {
+        pixel_class_ranges: true,
+        ..Options::default()
+    });
+    assert!(trial.dxil.len() < baseline.dxil.len());
 }
