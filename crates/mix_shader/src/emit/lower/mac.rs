@@ -219,6 +219,8 @@ pub(crate) struct Mac {
     pub bvh_miss: bool,
     /// Skip the unused intersection calculation for each BVH node type.
     pub bvh_branch_types: bool,
+    /// Sort nonnegative box distances using unsigned keys with misses last.
+    pub bvh_sort_keys: bool,
     /// Select the near and far box distances before multiplying by the inverse ray.
     pub bvh_order_box_slabs: bool,
     /// Resolve a box32 node's tail view before reading it.

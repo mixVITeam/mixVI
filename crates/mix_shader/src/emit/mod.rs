@@ -973,6 +973,8 @@ pub struct Options {
     /// Evaluate only the BVH intersection used by the current node type.
     /// Off until measured on Metal. The shader cache keys on it.
     pub bvh_branch_types: bool,
+    /// Sort nonnegative box distances using unsigned keys with misses last.
+    pub bvh_sort_keys: bool,
     /// Select the near and far box distances before multiplying by the inverse ray.
     pub bvh_order_box_slabs: bool,
     /// Read the box32 tail once, through the view for the page it lies in.
@@ -1871,6 +1873,7 @@ fn emit_form_with(
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             bvh_branch_types: options.bvh_branch_types,
+            bvh_sort_keys: options.bvh_sort_keys,
             bvh_order_box_slabs: options.bvh_order_box_slabs,
             bvh_single_tail_load: options.bvh_single_tail_load,
             descriptor_as_data: options.descriptor_as_data,

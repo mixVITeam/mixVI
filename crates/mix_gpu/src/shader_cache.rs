@@ -583,6 +583,14 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
+    let key = if options.bvh_sort_keys {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"MIX_BVH_SORT_KEYS");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.bvh_order_box_slabs {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -987,6 +995,7 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         bvh_branch_types: crate::switch::on("MIX_BVH_BRANCH_TYPES"),
+        bvh_sort_keys: crate::switch::on("MIX_BVH_SORT_KEYS"),
         bvh_order_box_slabs: crate::switch::on("MIX_BVH_ORDER_BOX_SLABS"),
         bvh_single_tail_load: crate::switch::on("MIX_BVH_SINGLE_TAIL_LOAD"),
         lds_rounds: crate::mac_switches::lds_rounds(),
@@ -1708,6 +1717,13 @@ mod tests {
         let on = mix_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    #[test]
+    fn the_cache_separates_bvh_sort_keys() {
+        let base = mix_shader::emit::Options::default();
+        let trial = mix_shader::emit::Options { bvh_sort_keys: true, ..base };
+        assert_ne!(translation_build(base), translation_build(trial));
     }
 
     #[test]

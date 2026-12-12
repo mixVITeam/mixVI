@@ -230,13 +230,20 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
         assert_eq!(crossed, !triangles_only);
         let mut baseline_dxil = Vec::new();
         let mut timed_pipelines = Vec::new();
-        let variants = [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true)];
-        for (bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load) in variants {
+        let variants = [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (true, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ];
+        for (bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load, bvh_sort_keys) in variants {
             let shader = emit::emit_with(
                 &Container { parts: Vec::new() }, &native, &program, &structured, &io, &resources,
-                Options { host_wave32: true, bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load, ..Options::default() },
+                Options { host_wave32: true, bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load, bvh_sort_keys, ..Options::default() },
             ).expect("translate BVH ray program");
-            if bvh_branch_types || bvh_order_box_slabs || bvh_single_tail_load {
+            if bvh_branch_types || bvh_order_box_slabs || bvh_single_tail_load || bvh_sort_keys {
                 assert_ne!(shader.dxil, baseline_dxil, "the variant must change the translated shader");
             } else {
                 baseline_dxil.clone_from(&shader.dxil);
@@ -290,11 +297,11 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
             assert_eq!(m.errors(), 0);
             for (lane, (got, want)) in words.as_chunks::<4>().0.iter().zip(&expected).enumerate() {
-                assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} ordered_slabs={bvh_order_box_slabs} single_tail_load={bvh_single_tail_load} lane={lane}");
+                assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} ordered_slabs={bvh_order_box_slabs} single_tail_load={bvh_single_tail_load} sort_keys={bvh_sort_keys} lane={lane}");
             }
             if timing {
                 wait_for_bvh_timing(m, serial);
-                timed_pipelines.push(((bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load), pipeline, arguments));
+                timed_pipelines.push(((bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load, bvh_sort_keys), pipeline, arguments));
             } else {
                 m.release(pipeline.handle);
             }
@@ -311,7 +318,7 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
     }
 }
 
-type TimedBvhPipeline = ((bool, bool, bool), ComputePipeline, Vec<u8>);
+type TimedBvhPipeline = ((bool, bool, bool, bool), ComputePipeline, Vec<u8>);
 
 /// Timing mode runs each verified shader in every position of the sampling
 /// order. The completion callback records GPU time before publishing its serial.
@@ -346,10 +353,10 @@ fn time_bvh_dispatches(
         }
     }
     assert_eq!(m.errors(), errors);
-    for (((branches, slabs, single_tail), pipeline, _), mut values) in pipelines.into_iter().zip(samples) {
+    for (((branches, slabs, single_tail, sort_keys), pipeline, _), mut values) in pipelines.into_iter().zip(samples) {
         values.sort_unstable();
         let median = (values[ROUNDS / 2 - 1] + values[ROUNDS / 2]) / 2;
-        println!("BVH timing result: branches={branches} ordered_slabs={slabs} single_tail_load={single_tail} dispatches_per_batch={DISPATCHES} median_ns={median} samples={values:?}");
+        println!("BVH timing result: branches={branches} ordered_slabs={slabs} single_tail_load={single_tail} sort_keys={sort_keys} dispatches_per_batch={DISPATCHES} median_ns={median} samples={values:?}");
         m.release(pipeline.handle);
     }
 }

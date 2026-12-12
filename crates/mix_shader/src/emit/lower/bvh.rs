@@ -47,7 +47,7 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Bin, Cast, Term, V, pred};
+use crate::emit::bitcode::{Bin, Cast, Module, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 use crate::resource::Source;
@@ -538,21 +538,7 @@ impl Lower<'_> {
             child[i] = self.s.m.select(c, hit, w[i], none);
             key[i] = near;
         }
-        // GPURT's network: a valid child moves before a farther or invalid one.
-        for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
-            let valid_b = self.s.m.cmp(c, pred::NE, child[b], none);
-            let closer = self.s.m.cmp(c, pred::OLT, key[b], key[a]);
-            let move_b = self.s.m.bin(c, Bin::And, valid_b, closer);
-            let invalid_a = self.s.m.cmp(c, pred::EQ, child[a], none);
-            let swap = self.s.m.bin(c, Bin::Or, move_b, invalid_a);
-            let (ca, cb) = (child[a], child[b]);
-            child[a] = self.s.m.select(c, swap, cb, ca);
-            child[b] = self.s.m.select(c, swap, ca, cb);
-            let (ka, kb) = (key[a], key[b]);
-            key[a] = self.s.m.select(c, swap, kb, ka);
-            key[b] = self.s.m.select(c, swap, ka, kb);
-        }
-        child
+        sort_children(&mut self.s.m, c, child, key, self.x.mac.bvh_sort_keys)
     }
 
     /// The triangle result of a triangle node (`w`: its 16 dwords).
@@ -706,4 +692,69 @@ fn wide64(l: &mut Lower<'_>, lo: V, hi: V) -> V {
     let k32 = l.s.m.int_const(i64t, 32);
     let hi = l.s.m.bin(c, Bin::Shl, hi, k32);
     l.s.m.bin(c, Bin::Or, lo, hi)
+}
+
+fn sort_children(m: &mut Module, c: usize, mut child: [V; 4], mut key: [V; 4], packed: bool) -> [V; 4] {
+    let none = m.i32(INVALID);
+    if packed {
+        // Near starts at +0 and only increases on ordered greater-than.
+        // Its bits therefore sort as unsigned, including +infinity. A
+        // missing pointer stays last even when its box passed the slab test.
+        let word = m.int(32);
+        for i in 0..4 {
+            let bits = m.cast(c, Cast::Bitcast, key[i], word);
+            let miss = m.cmp(c, pred::EQ, child[i], none);
+            key[i] = m.select(c, miss, none, bits);
+        }
+    }
+    // Keep the network and strict comparisons for ties. Two misses have
+    // identical keys and pointers, so their relative order is unobservable.
+    for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+        let swap = if packed {
+            m.cmp(c, pred::IULT, key[b], key[a])
+        } else {
+            let valid_b = m.cmp(c, pred::NE, child[b], none);
+            let closer = m.cmp(c, pred::OLT, key[b], key[a]);
+            let move_b = m.bin(c, Bin::And, valid_b, closer);
+            let invalid_a = m.cmp(c, pred::EQ, child[a], none);
+            m.bin(c, Bin::Or, move_b, invalid_a)
+        };
+        let (ca, cb) = (child[a], child[b]);
+        child[a] = m.select(c, swap, cb, ca);
+        child[b] = m.select(c, swap, ca, cb);
+        let (ka, kb) = (key[a], key[b]);
+        key[a] = m.select(c, swap, kb, ka);
+        key[b] = m.select(c, swap, ka, kb);
+    }
+    child
+}
+
+#[test]
+fn unsigned_box_keys_preserve_the_reference_network() {
+    // Each child can miss or hit at any of five distances. Keep distinct
+    // pointers so equal-distance permutations remain observable.
+    let distances = [0, 1, 0x0080_0000, 1f32.to_bits(), f32::INFINITY.to_bits()];
+    for mut case in 0..6usize.pow(4) {
+        let mut expected = [INVALID; 4];
+        let mut keys = [0.0; 4];
+        for i in 0..4 {
+            if let Some(&bits) = distances.get(case % 6) {
+                expected[i] = i as u32;
+                keys[i] = f32::from_bits(bits);
+            }
+            case /= 6;
+        }
+        let mut m = Module::default();
+        let c = m.new_block();
+        let children = expected.map(|x| m.i32(x));
+        let near = keys.map(|x| m.f32(x.to_bits()));
+        let actual = sort_children(&mut m, c, children, near, true);
+        for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
+            if expected[a] == INVALID || (expected[b] != INVALID && keys[b] < keys[a]) {
+                expected.swap(a, b);
+                keys.swap(a, b);
+            }
+        }
+        assert_eq!(actual.map(|x| m.constant_value(x).unwrap()), expected);
+    }
 }
