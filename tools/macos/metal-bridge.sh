@@ -2853,6 +2853,15 @@ static NSString *const FRAMEGEN_SOURCE =
     "    }\n"
     "    return sad;\n"
     "}\n"
+    "#ifdef FG_REUSE\n"
+    "// Adjacent coarse candidates shift by one column of the 3x3 sample grid.\n"
+    "// Clamp each tap separately, including when the center lies outside the image.\n"
+    "static float3 fg_column(texture2d<float, access::read> image, int2 c, int2 lim) {\n"
+    "    return float3(image.read(uint2(clamp(c + int2(0, -2), int2(0), lim))).x,\n"
+    "                  image.read(uint2(clamp(c, int2(0), lim))).x,\n"
+    "                  image.read(uint2(clamp(c + int2(0, 2), int2(0), lim))).x);\n"
+    "}\n"
+    "#endif\n"
     "kernel void fg_flow_est(texture2d<float, access::read> prev_y [[texture(0)]],\n"
     "                        texture2d<float, access::read> curr_y [[texture(1)]],\n"
     "                        texture2d<half, access::write> flow_out [[texture(2)]],\n"
@@ -2865,6 +2874,26 @@ static NSString *const FRAMEGEN_SOURCE =
     "    float best_sad = block_sad(prev_y, curr_y, c0, int2(0, 0), lim) * 0.96;\n"
     "    int2 best_d = int2(0, 0);\n"
     "    if (best_sad > 0.03) {\n"
+    "#ifdef FG_REUSE\n"
+    "        float3 left = fg_column(prev_y, c0 + int2(-2, 0), lim);\n"
+    "        float3 mid = fg_column(prev_y, c0, lim);\n"
+    "        float3 right = fg_column(prev_y, c0 + int2(2, 0), lim);\n"
+    "        for (int dy = -10; dy <= 10 && best_sad > 0.0; dy += 2) {\n"
+    "            float3 a = fg_column(curr_y, c0 + int2(-12, dy), lim);\n"
+    "            float3 b = fg_column(curr_y, c0 + int2(-10, dy), lim);\n"
+    "            for (int dx = -10; dx <= 10; dx += 2) {\n"
+    "                float3 c = fg_column(curr_y, c0 + int2(dx + 2, dy), lim);\n"
+    "                float3 l = abs(left - a), m = abs(mid - b), r = abs(right - c);\n"
+    "                a = b;\n"
+    "                b = c;\n"
+    "                if (dx == 0 && dy == 0) continue;\n"
+    "                // Match block_sad row order and keep the first minimum on ties.\n"
+    "                float sad = l.x + m.x + r.x + l.y + m.y + r.y + l.z + m.z + r.z;\n"
+    "                if (sad < best_sad) { best_sad = sad; best_d = int2(dx, dy); }\n"
+    "                if (best_sad == 0.0) break;\n"
+    "            }\n"
+    "        }\n"
+    "#else\n"
     "        for (int dy = -10; dy <= 10; dy += 2) {\n"
     "            for (int dx = -10; dx <= 10; dx += 2) {\n"
     "                if (dx == 0 && dy == 0) continue;\n"
@@ -2872,6 +2901,7 @@ static NSString *const FRAMEGEN_SOURCE =
     "                if (sad < best_sad) { best_sad = sad; best_d = int2(dx, dy); }\n"
     "            }\n"
     "        }\n"
+    "#endif\n"
     "        int2 cd = best_d;\n"
     "        for (int dy = -1; dy <= 1; dy++) {\n"
     "            for (int dx = -1; dx <= 1; dx++) {\n"
@@ -3019,7 +3049,12 @@ static int fg_init_pipelines(void)
     if (tried) return 0;
     tried = 1;
     NSError *e = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:FRAMEGEN_SOURCE options:nil error:&e];
+    MTLCompileOptions *options = nil;
+    if (env_u64("MIX_METAL_FRAMEGEN_REUSE", 0) == 1) {
+        options = [MTLCompileOptions new];
+        options.preprocessorMacros = @{@"FG_REUSE": @1};
+    }
+    id<MTLLibrary> lib = [device newLibraryWithSource:FRAMEGEN_SOURCE options:options error:&e];
     if (!lib) {
         fprintf(stderr, "mix_metal: framegen shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return 0;

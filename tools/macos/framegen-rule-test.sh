@@ -153,6 +153,71 @@ static int check(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPi
     return result[2] != expected;
 }
 
+// Run both versions on the same odd-sized luma planes, including the last
+// partial threadgroup. Compare all half bits and the confidence counters.
+static int check_flow(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLLibrary> original)
+{
+    enum { w = 37, h = 25, fw = (w + 1) / 2, fh = (h + 1) / 2 };
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.preprocessorMacros = @{@"FG_REUSE": @1};
+    NSError *error = nil;
+    id<MTLLibrary> reuse = [device newLibraryWithSource:FRAMEGEN_SOURCE options:options error:&error];
+    if (!reuse) {
+        fprintf(stderr, "flow compile failed: %s\n", error.localizedDescription.UTF8String);
+        return 1;
+    }
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                                               width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> prev = [device newTextureWithDescriptor:d];
+    id<MTLTexture> curr = [device newTextureWithDescriptor:d];
+    d.width = fw;
+    d.height = fh;
+    d.pixelFormat = MTLPixelFormatRGBA16Float;
+    d.usage = MTLTextureUsageShaderWrite;
+    id<MTLTexture> out = [device newTextureWithDescriptor:d];
+    id<MTLBuffer> stats = [device newBufferWithLength:3 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!prev || !curr || !out || !stats) return 1;
+    uint8_t a[w*h], b[w*h];
+    uint16_t pixels[2][fw*fh*4];
+    uint32_t counts[2][3];
+    for (int i = 0; i < w*h; ++i) a[i] = (uint8_t)(i * i + 17 * i);
+    [prev replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:a bytesPerRow:w];
+    for (int shift = 0; shift <= 12; ++shift) {
+        for (int i = 0; i < w*h; ++i) b[i] = a[(i + shift) % (w*h)];
+        [curr replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:b bytesPerRow:w];
+        for (int k = 0; k < 2; ++k) {
+            id<MTLFunction> fn = [(k ? reuse : original) newFunctionWithName:@"fg_flow_est"];
+            if (!fn) return 1;
+            id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithFunction:fn error:&error];
+            if (!pipe) return 1;
+            memset(stats.contents, 0, stats.length);
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pipe];
+            [enc setTexture:prev atIndex:0];
+            [enc setTexture:curr atIndex:1];
+            [enc setTexture:out atIndex:2];
+            [enc setBuffer:stats offset:0 atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((fw+7)/8, (fh+7)/8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) return 1;
+            [out getBytes:pixels[k] bytesPerRow:fw*8 fromRegion:MTLRegionMake2D(0, 0, fw, fh) mipmapLevel:0];
+            memcpy(counts[k], stats.contents, stats.length);
+        }
+        if (counts[0][0] != fw*fh || memcmp(counts[0], counts[1], sizeof counts[0]) ||
+            memcmp(pixels[0], pixels[1], sizeof pixels[0])) {
+            fprintf(stderr, "flow mismatch at shift %d\n", shift);
+            return 1;
+        }
+    }
+    puts("ok   reused samples preserve motion, residuals and confidence counts");
+    return 0;
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -169,7 +234,7 @@ int main(void)
             fprintf(stderr, "%s\n", error.localizedDescription.UTF8String ?: "Metal unavailable");
             return 1;
         }
-        int failures = 0;
+        int failures = check_flow(device, queue, library);
         struct motion_case legacy = {.mask = 1};
         failures += check(device, queue, pipeline, "clean motion keeps interpolation", 0, 0, legacy, 139);
         failures += check(device, queue, pipeline, "first frame of a cut uses the current image", 35, 0, legacy, 153);
