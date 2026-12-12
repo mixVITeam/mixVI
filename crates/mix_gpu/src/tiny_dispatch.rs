@@ -97,6 +97,13 @@ pub(crate) fn no_work(groups: [u32; 3]) -> bool {
     groups.contains(&0)
 }
 
+/// Only direct counts reach this check. Indirect mesh records can encode a
+/// one-dimensional launch as (x, 0, 0), unlike the direct Metal grid.
+pub(crate) fn skip_empty_draw(counts: [u32; 3]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    no_work(counts) && *ON.get_or_init(|| crate::switch::on("MIX_METAL_SKIP_EMPTY_DRAWS"))
+}
+
 /// What a dispatch of the zeroing idiom left behind, for [`same_zero_write`]:
 /// the pipeline it ran, the heaps and arguments it was given, the
 /// threadgroups it launched, and where in the stream its command ended.
@@ -194,6 +201,14 @@ mod tests {
         assert!(no_work([4, 1, 0]));
         assert!(!no_work([1, 1, 1]));
         assert!(!no_work([207, 3, 1]));
+    }
+
+    #[test]
+    fn a_short_primitive_can_still_run_vertex_shaders() {
+        for count in [1, 2, u32::MAX] {
+            assert!(!skip_empty_draw([count, 1, 1]));
+            assert!(!skip_empty_draw([1, count, 1]));
+        }
     }
 
     /// The rule the dispatch path asks before it leaves a repeat out: same
