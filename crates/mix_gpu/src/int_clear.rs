@@ -26,9 +26,38 @@ fn closest(v: f32, lo: f64, hi: f64) -> f64 {
     f64::from(v).round_ties_even().clamp(lo, hi)
 }
 
+/// clear_buf_u32 cycles through only the active words. A fill writes every
+/// byte, so decline truncated words and counts outside the kernel's u32 grid.
+pub(crate) fn uniform_fill(v: [u32; 4], channels: u32, offset: u64, bytes: u64) -> bool {
+    matches!(channels, 2 | 4)
+        && (offset | bytes) & 3 == 0
+        && bytes > 0
+        && bytes / 4 <= u64::from(u32::MAX - 63)
+        && v[..channels as usize].iter().all(|&word| word == u32::from_ne_bytes([v[0] as u8; 4]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{signed, unsigned};
+
+    #[test]
+    fn byte_fills_match_the_active_buffer_channels() {
+        for byte in 0..=255u8 {
+            let word = u32::from_ne_bytes([byte; 4]);
+            for channels in [2, 4] {
+                let mut values = [word; 4];
+                for i in 0..4 {
+                    values[i] ^= 0x100;
+                    assert_eq!(super::uniform_fill(values, channels, 4, 32), i >= channels as usize);
+                    values[i] = word;
+                }
+                assert!(super::uniform_fill(values, channels, 4, 32));
+            }
+        }
+        for (offset, bytes) in [(1, 16), (0, 0), (0, 15), (0, 1 << 34)] {
+            assert!(!super::uniform_fill([u32::MAX; 4], 4, offset, bytes));
+        }
+    }
 
     #[test]
     fn unsigned_channels_take_the_closest_value() {

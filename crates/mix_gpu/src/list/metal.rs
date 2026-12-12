@@ -5021,7 +5021,13 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             let v0 = vals[0];
             let byte = (v0 & 0xff) as u8;
             let uniform_byte = v0 == u32::from_ne_bytes([byte; 4]);
-            if vals == [0; 4] || (channels == 1 && uniform_byte) {
+            static BYTE_CLEARS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if vals == [0; 4]
+                || (channels == 1 && uniform_byte)
+                || (uniform_byte
+                    && *BYTE_CLEARS.get_or_init(|| crate::switch::on("MIX_METAL_BYTE_CLEARS"))
+                    && crate::int_clear::uniform_fill(vals, channels, place.offset, avail))
+            {
                 r.current.stream.fill(place.handle, place.offset, avail, byte);
                 r.current.stream.fix_place(0, 1, va, avail);
             } else {
