@@ -5513,7 +5513,14 @@ static const char *CLAMP_SOURCE =
     "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
     "            uint left = (1u << 27) - min(used, 1u << 27);\n"
     "            uint spent = 0;\n"
-    "            for (uint i = 0; i < 64; i++) {\n"
+    "#ifdef MIX_CLAMP_LIVE\n"
+    "            // The guard above proves the subtraction cannot wrap. Later lanes\n"
+    "            // already wrote zero costs and empty output records.\n"
+    "            uint limit = min(64u, walked - tile * 64u);\n"
+    "#else\n"
+    "            constexpr uint limit = 64u;\n"
+    "#endif\n"
+    "            for (uint i = 0; i < limit; i++) {\n"
     "                if (costs[i] > left) { costs[i] = 0xffffffffu; left = 0; } else { left -= costs[i]; spent += costs[i]; }\n"
     "            }\n"
     "            if (spent) atomic_fetch_add_explicit(budget, spent, memory_order_relaxed);\n"
@@ -6283,7 +6290,12 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
+        MTLCompileOptions *options = nil;
+        if (env_u64("MIX_METAL_CLAMP_LIVE", 0) == 1) {
+            options = [MTLCompileOptions new];
+            options.preprocessorMacros = @{@"MIX_CLAMP_LIVE": @1};
+        }
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:options error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "mix_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
