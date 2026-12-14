@@ -1,8 +1,8 @@
 # mixVI
 
-mixVI runs the Xbox Series build of the title on Apple Silicon Macs. Its Mix runtime is based on [VIctory](https://github.com/Marvisak/VIctory). The game's x86-64 executable runs under CrossOver Wine and Rosetta 2, and its graphics go straight to Metal through mixVI's bridge, with MetalFX upscaling.
+mixVI runs the Xbox Series build of the title on Apple Silicon Macs. The game's x86-64 executable runs under CrossOver Wine and Rosetta 2, and its graphics go straight to Metal through mixVI's bridge, with MetalFX upscaling.
 
-This build replaces large parts of mixVI's own streaming, memory and shader code with code ported from **larp**, a Windows fork of VIctory, in the GIMZZY build of 5 December 2026. larp fixes texture streaming, lighting and shadows on PC. mixVI brings those fixes to the Mac's unified memory.
+This build replaces large parts of mixVI's own streaming, memory and shader code with code ported from the 5 December 2026 GIMZZY build of **larp** for Windows. larp fixes texture streaming, lighting and shadows on PC. mixVI brings those fixes to the Mac's unified memory.
 
 The checkout contains the runtime source and build scripts; the launcher is in [mixVITeam/mixLauncher](https://github.com/mixVITeam/mixLauncher). A fresh setup installs the build dependencies and builds Wine from source. No game files are included; you must supply your own legally obtained copy of the title and Apple's Game Porting Toolkit locally.
 
@@ -54,7 +54,7 @@ It builds into this checkout's `target/` and finds the checkout on its own; set 
 
 ### Command line
 
-Use `MIX_*` for runtime switches, `tools/macos/mix.sh` for the command-line launcher, and `mix.toml` for local configuration. An existing `victory.toml` is read when `mix.toml` is absent.
+Use `MIX_*` for runtime switches, `tools/macos/mix.sh` for the command-line launcher, and `mix.toml` for local configuration.
 
 ```sh
 game_dir="/Volumes/YourDrive/YourGameFolder"
