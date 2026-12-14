@@ -120,6 +120,8 @@ On foot:
 | Down, Left arrows | d-pad down, left | |
 | Esc, P | Menu | pause, map (pointer released on Esc) |
 | Enter, Backspace, arrows | A, B, d-pad | menus |
+| M, T | View, d-pad up | camera (as V), phone (as Up) |
+| Z, Alt, G | d-pad down, down, left | as the Down and Left arrows |
 
 Driving (only these rows change; the rest stay as on foot):
 
@@ -134,6 +136,8 @@ Driving (only these rows change; the rest stay as on foot):
 | E | left stick click | horn |
 | Q | d-pad left | radio |
 | H | d-pad right | headlights |
+| X | A | the A button, which Shift gives up to leaning |
+| Tab | X | switch weapon |
 
 Switching:
 
@@ -252,6 +256,39 @@ mouse_deadzone = 0.15
   and no mouse, which nobody plays with. `'console'` brings them back.
 - With a real pad, both drive one pad through `mac::merged` and `one_pad`; the
   last used device is tracked beside it for the prompts.
+
+### The key names
+
+`[input.keys]`, `resync` and `enter_or_leave` take these names (`mix_core::input::KEY_NAMES`):
+
+- letters and digits (`W`, `7`);
+- `Space`, `Tab`, `Esc`, `Enter`, `Backspace`, `CapsLock`, `Up`, `Down`, `Left`, `Right`, `Backquote`;
+- `Shift`, `Ctrl` and `Alt`, which are both sides, and `LeftShift`, `RightShift`, `LeftCtrl`, `RightCtrl`, `LeftAlt`, `RightAlt`, which are one;
+- `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`;
+- `Minus`, `Equals`, `LeftBracket`, `RightBracket`, `Backslash`, `Semicolon`, `Apostrophe`, `Comma`, `Period`, `Slash`, for the keys in those places on a US keyboard;
+- `F1` to `F12`;
+- `Num0` to `Num9`, `NumMultiply`, `NumAdd`, `NumSubtract`, `NumDecimal`, `NumDivide`;
+- `MouseLeft`, `MouseRight`, `MouseMiddle`, `Mouse4`, `Mouse5`.
+
+`Control`, `Escape`, `Return`, `Back`, `Mouse1` to `Mouse3` and `` ` `` are other spellings.
+
+A line with no `drive.` moves its key in both layers, except where the driving table holds that key: the car keeps its row. A line for one side takes that key out of the row for both, which keeps the other side, and where a file has a line for both and one for a side, the side's wins.
+
+On a Mac, going by Wine's macOS driver: Command arrives as `Alt` and Option as no key at all; the delete key is `Backspace`, and `Delete` is fn with it; F6 to F10 are the control hotkeys while `MIX_CONTROL_HOTKEYS=1` (the mixVI profile sets it), so a row on them does nothing; the F keys need fn unless macOS is set to use them as standard keys; and `CapsLock` arrives as a press and a release at once, so it cannot be held.
+
+### Freeing a key
+
+`"None"` frees a key instead of binding it. `"R" = "None"` takes `R` out of both layers, on foot and in a car, unless a `drive.R` line binds it there. `"drive.W" = "None"` takes `W` out of the car only, where it does not fall back to its on-foot row. Other keys that send the same input still do, so `"Escape" = "None"` leaves `P` as Menu, and `"LeftShift" = "None"` frees the left key alone.
+
+To move a row, give the new key the input and give the old key `"None"`. A key the driving table holds needs a `drive.` line of its own if the car is to keep it: `"W" = "None"` alone takes the throttle off `W` as well.
+
+### The key caps
+
+The key caps in the button prompts read the same rows as the fold, so a moved key shows on its cap. Where several keys send one input, the cap says the one a line bound, and else the first in the table.
+
+### The layout as data
+
+`tools/macos/input-layout.json` holds the default layout for mixLauncher's Keys page: a `version` (the file's shape, not its rows); `layers.on_foot` and `layers.driving`, each row a `key`, the pad `input` it sends and an `action` name; the `keys` that `[input.keys]` takes (other spellings aside); and the `pad_inputs` a line can give them. `driving` lists the rows a car changes, and a key it does not name works as on foot. The `console` layout is not in it. It is generated from `mix_core::input`, and a test fails when the file is behind: `MIX_WRITE_INPUT_LAYOUT=1 cargo test -p mix_core input_layout` writes it.
 
 ## Verification
 

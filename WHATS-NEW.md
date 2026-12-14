@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Keys and key prompts (14 December 2026)
+
+`[input.keys]` in `mix.toml` can name function keys, the number pad, punctuation, the Home to Delete block and one side of Shift, Ctrl or Alt. A line for one side takes that key from the row for both, and `"None"` frees a key. The key caps in the button prompts show the keys you bind, and `tools/macos/input-layout.json` publishes the default layout for mixLauncher. [Key names](docs/plans/keyboard-mouse.md#the-key-names)
+
 ## Open water with the reflection resolve (14 December 2026)
 
 On Macs under 24 GB the launcher no longer leaves out the reflection resolve. Without it the open sea was not drawn in the mission after the boat cutscene, only the water along the coasts. On an M1 Pro with 16 GB, keeping the resolve brought the sea back at no measurable cost in frame rate. [Measurements](docs/reproduce-mixvi.md#open-water-needs-the-reflection-resolve)

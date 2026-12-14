@@ -109,8 +109,9 @@ pub fn use_input(input: &MixInput) {
         Ordering::Relaxed,
     );
     // The prompts' key caps are the pc layout's; the console one keeps the
-    // title's own pictures.
+    // title's own pictures. They read the rows the fold does.
     mix_core::input::set_layout(input.layout);
+    keys::publish_caps(input);
     let _ = SETTINGS.set(input.clone());
 }
 

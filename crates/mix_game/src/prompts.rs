@@ -120,6 +120,9 @@ const LABEL_MARGIN_TWIPS: i32 = 250;
 /// The tallest a row of a label is drawn: half the cell, so that a letter
 /// and a word of one key are drawn the same height.
 const TALLEST_ROW_TWIPS: f64 = 640.0;
+/// The least height, in ems, a row is scaled as if it had: a row of `-` or
+/// `.` alone would otherwise fill the cap.
+const SHORTEST_ROW_EMS: f64 = 0.5;
 /// The distance between a label's two rows, in ems.
 const ROW_EMS: f64 = 1.05;
 
@@ -225,7 +228,7 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
     let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
     let scale = (room / widest)
         .min(room / (bottom - top))
-        .min(TALLEST_ROW_TWIPS / tallest_row);
+        .min(TALLEST_ROW_TWIPS / tallest_row.max(SHORTEST_ROW_EMS));
     let middle = f64::from(CELL_TWIPS) / 2.0;
     let mut contours = Vec::new();
     for (row, (low, high)) in placed.iter().zip(&widths) {
@@ -1091,6 +1094,28 @@ mod tests {
                 .iter()
                 .all(|contour| contour.start.y == contours[0].start.y)
         );
+    }
+
+    #[test]
+    fn a_row_of_punctuation_is_not_blown_up_to_a_letters_height() {
+        // A dash a tenth of an em high is scaled as half an em, so it is as
+        // wide and thin as beside a letter, not the width of the cap.
+        let dash = Glyph {
+            contours: vec![Contour {
+                start: [0.0, 0.0],
+                edges: [[0.0, 0.1], [0.4, 0.1], [0.4, 0.0], [0.0, 0.0]]
+                    .map(Edge::Line)
+                    .to_vec(),
+            }],
+            advance_ems: 0.5,
+        };
+        let drawn = label(&["-"], &HashMap::from([('-', dash)])).unwrap();
+        let points: Vec<Point> = drawn[0].points().collect();
+        let span = |at: fn(&Point) -> i32| {
+            let each = points.iter().map(at);
+            each.clone().max().unwrap() - each.min().unwrap()
+        };
+        assert_eq!((span(|point| point.x), span(|point| point.y)), (512, 128));
     }
 
     #[test]

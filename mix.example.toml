@@ -55,10 +55,23 @@ mouse_deadzone = 0.15
 
 # One line per key, to move a row of the table: "W" = "LeftStickUp",
 # "drive.W" = "RightTrigger" (the driving layer), "MouseLeft" = "RightTrigger".
+# "None" frees a key instead of binding it: "R" = "None" on foot and in a car
+# (a drive.R line can bind it there), "drive.W" = "None" in a car only.
+# Keys: letters and digits; Space, Tab, Esc, Enter, Backspace, CapsLock, the
+# arrows Up Down Left Right, Backquote; Shift, Ctrl and Alt for both sides, or
+# LeftShift, RightShift, LeftCtrl, RightCtrl, LeftAlt, RightAlt; Home, End,
+# PageUp, PageDown, Insert, Delete; Minus, Equals, LeftBracket, RightBracket,
+# Backslash, Semicolon, Apostrophe, Comma, Period, Slash; F1 to F12; Num0 to
+# Num9, NumMultiply, NumAdd, NumSubtract, NumDecimal, NumDivide; MouseLeft,
+# MouseRight, MouseMiddle, Mouse4, Mouse5.
+# On a Mac, Wine sends Command as Alt and nothing for Option, the delete key is
+# Backspace, F6 to F10 are the control hotkeys while MIX_CONTROL_HOTKEYS=1, and
+# CapsLock arrives as a press and release at once, so it cannot be held.
 # [input.keys]
 
 # The button prompts show keys rather than the title's Xbox pad pictures
 # (docs/plans/key-prompts.md). A cap says the key of the layer in force, since
-# one picture cannot say both `W` the left stick and `W` the right trigger.
+# one picture cannot say both `W` the left stick and `W` the right trigger, and
+# the key you bound in [input.keys] rather than a default one that does the same.
 # There is no key for it here: env: MIX_KEY_PROMPTS=0 leaves the title's
 # own pictures, as the switch does everywhere it is unset.

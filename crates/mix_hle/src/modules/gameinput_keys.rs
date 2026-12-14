@@ -5,8 +5,8 @@
 //! it, the rule here is plain Rust.
 //!
 //! Two layers over one pad: **on foot** (the base) and **driving**, which
-//! replaces only the rows that clash. The tables, the pad's bits and the
-//! layers are `mix_core`'s (`mix_core::input`), so the key caps the
+//! replaces only the rows that clash. The tables, the key names, the pad's
+//! bits and the layers are `mix_core`'s (`mix_core::input`), so the key caps the
 //! prompts draw read the same rows this fold sends. A car's throttle and brake are the
 //! triggers on a GTA-style pad, not the left stick, so `W` has to send the
 //! left stick on foot and the right trigger in a car, so the layer has to be
@@ -19,10 +19,16 @@
 //! own bindings are packed in an archive we cannot read, so every row can be
 //! moved with one line of `[input.keys]` and the manual checks confirm them.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use mix_core::config::{Input, Layout as Configured};
-use mix_core::input::{Axis, DRIVING, Layer, ON_FOOT, PadInput, button, stick, trigger};
+use mix_core::input::{Axis, DRIVING, KEY_NAMES, Layer, ON_FOOT, PadInput};
+use mix_core::input::{button, set_cap_rows, stick, trigger};
+
+/// The virtual keys a row's name stands for (`mix_core::input::KEY_NAMES`):
+/// both Shift keys, for one, since that is how devices report a modifier.
+pub(super) use mix_core::input::virtual_keys;
 
 use super::PadState;
 use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT};
@@ -55,37 +61,6 @@ fn apply(input: PadInput, pad: &mut PadState) {
     }
 }
 
-/// The virtual keys a row's name stands for: both Shift keys, for one, since
-/// that is how devices report a modifier.
-pub(super) fn virtual_keys(name: &str) -> Option<Vec<u8>> {
-    let name = name.trim();
-    let keys = match name {
-        "Space" => vec![0x20],
-        "Shift" => vec![0xA0, 0xA1],
-        "Ctrl" | "Control" => vec![0xA2, 0xA3],
-        "Alt" => vec![0xA4, 0xA5],
-        "Tab" => vec![0x09],
-        "Esc" | "Escape" => vec![0x1B],
-        "Enter" | "Return" => vec![0x0D],
-        "Backspace" | "Back" => vec![0x08],
-        "Up" => vec![0x26],
-        "Down" => vec![0x28],
-        "Left" => vec![0x25],
-        "Right" => vec![0x27],
-        "Backquote" | "Quote" | "`" => vec![RESYNC],
-        "MouseLeft" | "Mouse1" => vec![0x01],
-        "MouseRight" | "Mouse2" => vec![0x02],
-        "MouseMiddle" | "Mouse3" => vec![0x04],
-        "Mouse4" => vec![0x05],
-        "Mouse5" => vec![0x06],
-        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-            vec![k.as_bytes()[0].to_ascii_uppercase()]
-        }
-        _ => return None,
-    };
-    Some(keys)
-}
-
 /// One line of the layout: the keys that send `input`.
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
@@ -93,6 +68,22 @@ struct Row {
     name: String,
     keys: Vec<u8>,
     input: PadInput,
+    /// A line of `[input.keys]` bound it, so a cap says its key first.
+    bound: bool,
+}
+
+impl Row {
+    /// Takes `keys` from the row. A row for both sides of a modifier that is
+    /// left with one is that side's, and its name (so its cap) says which.
+    fn release(&mut self, keys: &[u8]) {
+        let held = self.keys.len();
+        self.keys.retain(|key| !keys.contains(key));
+        if self.keys.len() < held
+            && let Some(&(name, ..)) = KEY_NAMES.iter().find(|(_, own, _)| *own == self.keys)
+        {
+            name.clone_into(&mut self.name);
+        }
+    }
 }
 
 /// `console`: the keys keyboard play had before keyboard and mouse support,
@@ -132,23 +123,63 @@ fn rows(table: &[(&str, PadInput)]) -> Vec<Row> {
             name: name.to_owned(),
             keys: virtual_keys(name).unwrap_or_default(),
             input,
+            bound: false,
         })
         .collect()
+}
+
+/// Takes `keys` from every row but the one at `but`, and drops the rows left
+/// with no key.
+fn release(rows: &mut Vec<Row>, keys: &[u8], but: Option<usize>) {
+    for (index, row) in rows.iter_mut().enumerate() {
+        if Some(index) != but {
+            row.release(keys);
+        }
+    }
+    rows.retain(|row| !row.keys.is_empty());
+}
+
+/// One `[input.keys]` line: the key it names, and what that key is to send, if
+/// anything.
+struct Line {
+    driving: bool,
+    name: String,
+    keys: Vec<u8>,
+    /// `None` for `"None"`: the key sends nothing.
+    input: Option<PadInput>,
 }
 
 /// Puts `row` among `rows`: the row of that name is replaced, else the row
 /// whose keys are the same — `[input.keys]` names a key, and an alias in
 /// `virtual_keys` (`"Escape"` for `"Esc"`) moves that row rather than adding a
-/// second one for the same key — else it is added.
+/// second one for the same key — else it is added. Its keys then leave every
+/// other row, so that `"LeftShift"` takes the left key from the row for both
+/// and no key sends two rows' inputs. A row that says what the table already
+/// does changes nothing, its caps included.
 fn set(rows: &mut Vec<Row>, row: Row) {
+    let as_before = |key: &u8| {
+        rows.iter()
+            .any(|r| r.input == row.input && r.keys.contains(key))
+    };
+    if row.keys.iter().all(as_before) {
+        return;
+    }
     let found = rows
         .iter()
         .position(|r| r.name.eq_ignore_ascii_case(&row.name))
         .or_else(|| rows.iter().position(|r| r.keys == row.keys));
-    match found {
-        Some(index) => rows[index] = row,
-        None => rows.push(row),
-    }
+    let taken = row.keys.clone();
+    let at = match found {
+        Some(index) => {
+            rows[index] = row;
+            index
+        }
+        None => {
+            rows.push(row);
+            rows.len() - 1
+        }
+    };
+    release(rows, &taken, Some(at));
 }
 
 /// The `[input]` layout: the two layers' tables, and whether the layer flips.
@@ -163,6 +194,11 @@ pub(super) struct Layout {
 impl Layout {
     /// The layout `input` names, with its `[input.keys]` rows over it.
     pub(super) fn new(input: &Input) -> Layout {
+        Layout::read(input, true)
+    }
+
+    /// [`Layout::new`], saying what it left out only with `log`.
+    fn read(input: &Input, log: bool) -> Layout {
         let mut layout = match input.layout {
             Configured::Pc => {
                 let on_foot = rows(&ON_FOOT);
@@ -178,8 +214,16 @@ impl Layout {
                 pc: false,
             },
         };
-        layout.overridden(&input.keys);
+        layout.overridden(&input.keys, log);
         layout
+    }
+
+    /// The rows of `layer` as the prompts' caps read them: a cap says one key
+    /// for each input, so the rows `[input.keys]` bound come first.
+    fn cap_rows(&self, layer: Layer) -> Vec<(String, PadInput)> {
+        let mut rows = self.table(layer).to_vec();
+        rows.sort_by_key(|row| !row.bound);
+        rows.into_iter().map(|row| (row.name, row.input)).collect()
     }
 
     /// `pc`: two layers, and the mouse on the right stick.
@@ -207,50 +251,91 @@ impl Layout {
         }
     }
 
-    /// `[input.keys]`: one line per key, `drive.` for the driving layer.
-    fn overridden(&mut self, keys: &BTreeMap<String, String>) {
+    /// `[input.keys]`: one line per key, `drive.` for the driving layer. The
+    /// lines for both layers come first and the `drive.` ones over them, and
+    /// among each the lines for both sides of a modifier before those for one,
+    /// so that the narrower line has the last word. `"None"` frees a key: in
+    /// both layers unless a `drive.` line binds it, or with `drive.` only in a
+    /// car, where it does not fall back to its on-foot row.
+    fn overridden(&mut self, keys: &BTreeMap<String, String>, log: bool) {
+        let mut lines = Vec::new();
         for (name, input) in keys {
             let (name, driving) = match name.trim().strip_prefix("drive.") {
                 Some(key) => (key.trim(), true),
                 None => (name.trim(), false),
             };
-            let Some(input) = PadInput::from_name(input) else {
-                tracing::warn!(
-                    key = name,
-                    value = input,
-                    "input.keys: no pad input by that name; the row stays as it is"
-                );
+            let input = if input.trim().eq_ignore_ascii_case("None") {
+                None
+            } else if let Some(input) = PadInput::from_name(input) {
+                Some(input)
+            } else {
+                if log {
+                    tracing::warn!(
+                        key = name,
+                        value = input,
+                        "input.keys: no pad input by that name; the row stays as it is"
+                    );
+                }
                 continue;
             };
             let Some(keys) = virtual_keys(name) else {
-                tracing::warn!(
-                    key = name,
-                    "input.keys: no key by that name; the row stays as it is"
-                );
+                if log {
+                    tracing::warn!(
+                        key = name,
+                        "input.keys: no key by that name; the row stays as it is"
+                    );
+                }
                 continue;
             };
-            let row = Row {
-                name: name.to_owned(),
-                keys,
-                input,
-            };
-            if driving {
-                if !self.pc {
+            if driving && !self.pc {
+                if log {
                     tracing::warn!(
                         key = name,
                         "input.keys: the console layout has one layer; 'drive.' is left out"
                     );
-                    continue;
                 }
+                continue;
+            }
+            lines.push(Line {
+                driving,
+                name: name.to_owned(),
+                keys,
+                input,
+            });
+        }
+        // Among lines of one width, the ones that free a key go first.
+        lines.sort_by_key(|line| (line.driving, Reverse(line.keys.len()), line.input.is_some()));
+        // A driving row holds its key in a car whatever a line says on foot,
+        // until a line frees the key.
+        let mut held: Vec<u8> = driving_rows()
+            .into_iter()
+            .flat_map(|row| row.keys)
+            .collect();
+        for line in lines {
+            let Some(input) = line.input else {
+                if !line.driving {
+                    release(&mut self.on_foot, &line.keys, None);
+                    held.retain(|key| !line.keys.contains(key));
+                }
+                release(&mut self.driving, &line.keys, None);
+                continue;
+            };
+            let row = Row {
+                name: line.name,
+                keys: line.keys,
+                input,
+                bound: true,
+            };
+            if line.driving {
                 set(&mut self.driving, row);
                 continue;
             }
-            // A driving row of the same name keeps its own input.
-            let own = DRIVING
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(&row.name));
-            if self.pc && !own {
-                set(&mut self.driving, row.clone());
+            if self.pc {
+                let mut car = row.clone();
+                car.release(&held);
+                if !car.keys.is_empty() {
+                    set(&mut self.driving, car);
+                }
             }
             set(&mut self.on_foot, row);
         }
@@ -273,8 +358,19 @@ fn driving_rows() -> Vec<Row> {
             name: name.to_owned(),
             keys: virtual_keys(name).unwrap_or_default(),
             input,
+            bound: false,
         })
         .collect()
+}
+
+/// Hands the prompts (`mix_core::input`) the rows the fold reads, so that the
+/// cap of a key `[input.keys]` moved says the new key.
+pub(super) fn publish_caps(input: &Input) {
+    let layout = Layout::read(input, false);
+    set_cap_rows(
+        layout.cap_rows(Layer::OnFoot),
+        layout.cap_rows(Layer::Driving),
+    );
 }
 
 /// The scripted keys (`MIX_KEYS`) as a pad. Their names are the console
@@ -373,7 +469,7 @@ impl Flipper {
 mod tests {
     use super::*;
     use mix_core::config::Mouse;
-    use mix_core::input::NAMED;
+    use mix_core::input::{Device, NAMED, caps, label};
 
     fn layout(layout: Configured) -> Layout {
         Layout::new(&Input {
@@ -804,6 +900,255 @@ mod tests {
             axes(fold(&console, Layer::OnFoot, b"W")),
             (0.0, 1.0, 0.0, 0.0)
         );
+    }
+
+    /// The pc layout with `lines` as its `[input.keys]`.
+    fn with_lines(lines: &[(&str, &str)]) -> Layout {
+        Layout::new(&Input {
+            keys: lines
+                .iter()
+                .map(|&(key, input)| (key.to_owned(), input.to_owned()))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Whatever the lines, a key is in one row of each layer, or in none.
+    fn assert_one_row_per_key(layout: &Layout) {
+        for table in [&layout.on_foot, &layout.driving] {
+            let mut keys: Vec<u8> = table.iter().flat_map(|row| row.keys.clone()).collect();
+            let all = keys.len();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), all, "{table:?}");
+        }
+    }
+
+    #[test]
+    fn input_keys_takes_the_new_key_names() {
+        let layout = with_lines(&[
+            ("F5", "View"),
+            ("Num8", "LeftStickUp"),
+            ("Comma", "Left"),
+            ("PageDown", "Y"),
+            ("drive.NumAdd", "RightTrigger"),
+        ]);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0x74]).buttons, VIEW);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0x68]).left_y, 1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xBC]).buttons, LEFT);
+        assert_eq!(fold(&layout, Layer::Driving, &[0x22]).buttons, Y);
+        assert_eq!(fold(&layout, Layer::Driving, &[0x6B]).right_trigger, 1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0x6B]), PadState::default());
+        assert_one_row_per_key(&layout);
+        // The resync key takes them too.
+        let mut flip = Flipper::new(&Input {
+            resync: "F12".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(flip.step(&[0x7B]), Some(Layer::Driving));
+    }
+
+    /// A key named for one side takes only that side from the row for both,
+    /// which keeps the other.
+    #[test]
+    fn one_side_of_a_modifier_can_be_moved_alone() {
+        let layout = with_lines(&[("LeftShift", "B")]);
+        // On foot: left Shift reloads, right Shift still sprints.
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA1]).buttons, A);
+        // In a car both still lean: the driving row holds them.
+        let lean = fold(&layout, Layer::Driving, &[0xA0]);
+        assert_eq!((lean.left_y, lean.buttons), (1.0, 0));
+        assert_one_row_per_key(&layout);
+        // A `drive.` line takes one side of the car's row.
+        let layout = with_lines(&[("drive.LeftShift", "X")]);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA0]).buttons, X);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA0]).left_y, 0.0);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA1]).left_y, 1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA0]).buttons, A);
+        assert_one_row_per_key(&layout);
+    }
+
+    /// With a line for both sides and one for a side, the side's has the last
+    /// word, though its name sorts first.
+    #[test]
+    fn the_line_for_one_side_beats_the_line_for_both() {
+        let layout = with_lines(&[("LeftShift", "B"), ("Shift", "X")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA1]).buttons, X);
+        assert_one_row_per_key(&layout);
+        let layout = with_lines(&[("drive.LeftShift", "B"), ("drive.Shift", "X")]);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA1]).buttons, X);
+        assert_one_row_per_key(&layout);
+    }
+
+    /// Another spelling of a key the car holds leaves the car's row, as its
+    /// own name does.
+    #[test]
+    fn another_spelling_leaves_the_cars_row_alone() {
+        let layout = with_lines(&[("Control", "X"), ("Mouse1", "A")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA2]).buttons, X);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA2]).left_y, -1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0x01]).buttons, A);
+        assert_eq!(
+            fold(&layout, Layer::Driving, &[0x01]).buttons,
+            LEFT_SHOULDER
+        );
+    }
+
+    /// A line for a key the car does not hold works in both layers.
+    #[test]
+    fn a_key_the_car_does_not_hold_moves_in_both_layers() {
+        let layout = with_lines(&[("LeftAlt", "Y")]);
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            assert_eq!(fold(&layout, layer, &[0xA4]).buttons, Y);
+            assert_eq!(fold(&layout, layer, &[0xA5]).buttons, DOWN);
+        }
+    }
+
+    /// `"None"` frees a key in both layers, unless a `drive.` line binds it in
+    /// a car.
+    #[test]
+    fn none_frees_a_key_in_both_layers() {
+        let layout = with_lines(&[("R", "None"), ("W", "None"), ("Escape", "None")]);
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            for key in [b'R', b'W', 0x1B] {
+                assert_eq!(
+                    fold(&layout, layer, &[key]),
+                    PadState::default(),
+                    "{key:#x}"
+                );
+            }
+            // The other keys of the row's input still send it.
+            assert_eq!(fold(&layout, layer, b"P").buttons, MENU);
+        }
+        assert_one_row_per_key(&layout);
+        let layout = with_lines(&[("W", "None"), ("drive.W", "RightTrigger")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"W"), PadState::default());
+        assert_eq!(fold(&layout, Layer::Driving, b"W").right_trigger, 1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"S").left_y, -1.0);
+    }
+
+    /// `drive.<key> = "None"` frees the key in a car only, and it does not fall
+    /// back to its on-foot row there.
+    #[test]
+    fn drive_none_frees_a_key_in_a_car_only() {
+        // R has no driving row, so a car reads its on-foot one; W has one.
+        let layout = with_lines(&[("drive.R", "None"), ("drive.W", "None")]);
+        assert_eq!(fold(&layout, Layer::Driving, b"R"), PadState::default());
+        assert_eq!(fold(&layout, Layer::Driving, b"W"), PadState::default());
+        assert_eq!(fold(&layout, Layer::OnFoot, b"R").buttons, B);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"W").left_y, 1.0);
+        // It wins over a line for both layers that binds the key.
+        let layout = with_lines(&[("R", "X"), ("drive.R", "None")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"R").buttons, X);
+        assert_eq!(fold(&layout, Layer::Driving, b"R"), PadState::default());
+    }
+
+    #[test]
+    fn none_can_free_one_side_of_a_modifier() {
+        let layout = with_lines(&[("LeftShift", "None")]);
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            assert_eq!(fold(&layout, layer, &[0xA0]), PadState::default());
+        }
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA1]).buttons, A);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA1]).left_y, 1.0);
+        assert_one_row_per_key(&layout);
+        // With both Shifts freed the car's lean row is gone, so the new line
+        // for one of them works in a car too.
+        let layout = with_lines(&[("Shift", "None"), ("LeftShift", "B")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA1]), PadState::default());
+        assert_one_row_per_key(&layout);
+    }
+
+    /// The value is read in any case, and the console layout's rows go too.
+    #[test]
+    fn none_is_read_in_any_case_and_in_the_console_layout() {
+        let layout = with_lines(&[("R", "none")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"R"), PadState::default());
+        let console = Layout::new(&Input {
+            layout: Configured::Console,
+            keys: [("W".to_owned(), "NONE".to_owned())].into(),
+            ..Default::default()
+        });
+        assert_eq!(fold(&console, Layer::OnFoot, b"W"), PadState::default());
+        assert_eq!(fold(&console, Layer::OnFoot, b"S").left_y, -1.0);
+    }
+
+    /// The cap of `input` in `layer` of `layout`, as the prompts would say it.
+    fn cap(layout: &Layout, layer: Layer, input: PadInput) -> Option<&'static str> {
+        let rows = layout.cap_rows(layer);
+        caps(rows.iter().map(|(name, input)| (name.as_str(), *input)))
+            .into_iter()
+            .find(|&(seen, _)| seen == input)
+            .map(|(_, cap)| cap)
+    }
+
+    /// With no `[input.keys]` the caps' rows are the default tables', row for
+    /// row, so nothing the prompts showed changes.
+    #[test]
+    fn unmoved_rows_reach_the_caps_as_the_tables_have_them() {
+        let layout = pc();
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            let published = layout.cap_rows(layer);
+            let published: Vec<(&str, PadInput)> = published
+                .iter()
+                .map(|(name, input)| (name.as_str(), *input))
+                .collect();
+            assert_eq!(published, mix_core::input::rows(layer));
+        }
+    }
+
+    /// A cap says the key `[input.keys]` bound, on foot and in a car, not a
+    /// default key that sends the same.
+    #[test]
+    fn the_caps_say_the_moved_keys() {
+        // Sprint moves to CapsLock: its cap, not Enter, which sends A too.
+        let layout = with_lines(&[("CapsLock", "A"), ("Shift", "None")]);
+        assert_eq!(cap(&layout, Layer::OnFoot, button(A)), Some("Caps"));
+        // In a car the throttle moves to the Up arrow; on foot W still walks.
+        let layout = with_lines(&[("drive.Up", "RightTrigger"), ("drive.W", "None")]);
+        assert_eq!(cap(&layout, Layer::Driving, trigger(false)), Some("Up"));
+        assert_eq!(
+            cap(&layout, Layer::OnFoot, stick(Axis::LeftY, 1)),
+            Some("W")
+        );
+        // With one side moved, both caps say which side.
+        let layout = with_lines(&[("LeftShift", "B")]);
+        assert_eq!(cap(&layout, Layer::OnFoot, button(B)), Some("LShift"));
+        assert_eq!(cap(&layout, Layer::OnFoot, button(A)), Some("RShift"));
+        assert_eq!(
+            cap(&layout, Layer::Driving, stick(Axis::LeftY, 1)),
+            Some("Shift")
+        );
+        // A freed key is on no cap; the next key that sends the input is.
+        let layout = with_lines(&[("R", "None")]);
+        assert_eq!(cap(&layout, Layer::OnFoot, button(B)), Some("Backspace"));
+        // A line that says what the table does leaves the caps as they were.
+        let layout = with_lines(&[("Enter", "A")]);
+        assert_eq!(cap(&layout, Layer::OnFoot, button(A)), Some("Shift"));
+    }
+
+    /// `use_input` hands `[input]` to `publish_caps`, and the labels the
+    /// prompts draw then say the moved key. The only test that publishes: the
+    /// rows are set once a run.
+    #[test]
+    fn the_prompts_read_the_published_rows() {
+        let input = Input {
+            keys: [
+                ("F5".to_owned(), "A".to_owned()),
+                ("Shift".to_owned(), "None".to_owned()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        publish_caps(&input);
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            assert_eq!(label(Device::Keys, layer, button(A)), Some("F5"));
+        }
     }
 
     /// No `[input]` at all: WASD, the mouse, two layers.
