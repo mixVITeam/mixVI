@@ -5,8 +5,8 @@
 //! it, the rule here is plain Rust.
 //!
 //! Two layers over one pad: **on foot** (the base) and **driving**, which
-//! replaces only the rows that clash. The tables, the pad's bits and the
-//! layers are `mix_core`'s (`mix_core::input`), so the key caps the
+//! replaces only the rows that clash. The tables, the key names, the pad's
+//! bits and the layers are `mix_core`'s (`mix_core::input`), so the key caps the
 //! prompts draw read the same rows this fold sends. A car's throttle and brake are the
 //! triggers on a GTA-style pad, not the left stick, so `W` has to send the
 //! left stick on foot and the right trigger in a car, so the layer has to be
@@ -19,10 +19,16 @@
 //! own bindings are packed in an archive we cannot read, so every row can be
 //! moved with one line of `[input.keys]` and the manual checks confirm them.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use mix_core::config::{Input, Layout as Configured};
-use mix_core::input::{Axis, DRIVING, Layer, ON_FOOT, PadInput, button, stick, trigger};
+use mix_core::input::{Axis, DRIVING, KEY_NAMES, Layer, ON_FOOT, PadInput};
+use mix_core::input::{button, stick, trigger};
+
+/// The virtual keys a row's name stands for (`mix_core::input::KEY_NAMES`):
+/// both Shift keys, for one, since that is how devices report a modifier.
+pub(super) use mix_core::input::virtual_keys;
 
 use super::PadState;
 use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT};
@@ -55,37 +61,6 @@ fn apply(input: PadInput, pad: &mut PadState) {
     }
 }
 
-/// The virtual keys a row's name stands for: both Shift keys, for one, since
-/// that is how devices report a modifier.
-pub(super) fn virtual_keys(name: &str) -> Option<Vec<u8>> {
-    let name = name.trim();
-    let keys = match name {
-        "Space" => vec![0x20],
-        "Shift" => vec![0xA0, 0xA1],
-        "Ctrl" | "Control" => vec![0xA2, 0xA3],
-        "Alt" => vec![0xA4, 0xA5],
-        "Tab" => vec![0x09],
-        "Esc" | "Escape" => vec![0x1B],
-        "Enter" | "Return" => vec![0x0D],
-        "Backspace" | "Back" => vec![0x08],
-        "Up" => vec![0x26],
-        "Down" => vec![0x28],
-        "Left" => vec![0x25],
-        "Right" => vec![0x27],
-        "Backquote" | "Quote" | "`" => vec![RESYNC],
-        "MouseLeft" | "Mouse1" => vec![0x01],
-        "MouseRight" | "Mouse2" => vec![0x02],
-        "MouseMiddle" | "Mouse3" => vec![0x04],
-        "Mouse4" => vec![0x05],
-        "Mouse5" => vec![0x06],
-        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-            vec![k.as_bytes()[0].to_ascii_uppercase()]
-        }
-        _ => return None,
-    };
-    Some(keys)
-}
-
 /// One line of the layout: the keys that send `input`.
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
@@ -93,6 +68,20 @@ struct Row {
     name: String,
     keys: Vec<u8>,
     input: PadInput,
+}
+
+impl Row {
+    /// Takes `keys` from the row. A row for both sides of a modifier that is
+    /// left with one is that side's, and its name (so its cap) says which.
+    fn release(&mut self, keys: &[u8]) {
+        let held = self.keys.len();
+        self.keys.retain(|key| !keys.contains(key));
+        if self.keys.len() < held
+            && let Some(&(name, ..)) = KEY_NAMES.iter().find(|(_, own, _)| *own == self.keys)
+        {
+            name.clone_into(&mut self.name);
+        }
+    }
 }
 
 /// `console`: the keys keyboard play had before keyboard and mouse support,
@@ -139,16 +128,31 @@ fn rows(table: &[(&str, PadInput)]) -> Vec<Row> {
 /// Puts `row` among `rows`: the row of that name is replaced, else the row
 /// whose keys are the same — `[input.keys]` names a key, and an alias in
 /// `virtual_keys` (`"Escape"` for `"Esc"`) moves that row rather than adding a
-/// second one for the same key — else it is added.
+/// second one for the same key — else it is added. Its keys then leave every
+/// other row, so that `"LeftShift"` takes the left key from the row for both
+/// and no key sends two rows' inputs.
 fn set(rows: &mut Vec<Row>, row: Row) {
     let found = rows
         .iter()
         .position(|r| r.name.eq_ignore_ascii_case(&row.name))
         .or_else(|| rows.iter().position(|r| r.keys == row.keys));
-    match found {
-        Some(index) => rows[index] = row,
-        None => rows.push(row),
+    let taken = row.keys.clone();
+    let at = match found {
+        Some(index) => {
+            rows[index] = row;
+            index
+        }
+        None => {
+            rows.push(row);
+            rows.len() - 1
+        }
+    };
+    for (index, other) in rows.iter_mut().enumerate() {
+        if index != at {
+            other.release(&taken);
+        }
     }
+    rows.retain(|row| !row.keys.is_empty());
 }
 
 /// The `[input]` layout: the two layers' tables, and whether the layer flips.
@@ -207,8 +211,12 @@ impl Layout {
         }
     }
 
-    /// `[input.keys]`: one line per key, `drive.` for the driving layer.
+    /// `[input.keys]`: one line per key, `drive.` for the driving layer. The
+    /// lines for both layers come first and the `drive.` ones over them, and
+    /// among each the lines for both sides of a modifier before those for one,
+    /// so that the narrower line has the last word.
     fn overridden(&mut self, keys: &BTreeMap<String, String>) {
+        let mut lines = Vec::new();
         for (name, input) in keys {
             let (name, driving) = match name.trim().strip_prefix("drive.") {
                 Some(key) => (key.trim(), true),
@@ -229,28 +237,37 @@ impl Layout {
                 );
                 continue;
             };
+            if driving && !self.pc {
+                tracing::warn!(
+                    key = name,
+                    "input.keys: the console layout has one layer; 'drive.' is left out"
+                );
+                continue;
+            }
             let row = Row {
                 name: name.to_owned(),
                 keys,
                 input,
             };
+            lines.push((driving, row));
+        }
+        lines.sort_by_key(|(driving, row)| (*driving, Reverse(row.keys.len())));
+        // A driving row holds its key in a car whatever a line says on foot.
+        let held: Vec<u8> = driving_rows()
+            .into_iter()
+            .flat_map(|row| row.keys)
+            .collect();
+        for (driving, row) in lines {
             if driving {
-                if !self.pc {
-                    tracing::warn!(
-                        key = name,
-                        "input.keys: the console layout has one layer; 'drive.' is left out"
-                    );
-                    continue;
-                }
                 set(&mut self.driving, row);
                 continue;
             }
-            // A driving row of the same name keeps its own input.
-            let own = DRIVING
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(&row.name));
-            if self.pc && !own {
-                set(&mut self.driving, row.clone());
+            if self.pc {
+                let mut car = row.clone();
+                car.release(&held);
+                if !car.keys.is_empty() {
+                    set(&mut self.driving, car);
+                }
             }
             set(&mut self.on_foot, row);
         }
@@ -804,6 +821,111 @@ mod tests {
             axes(fold(&console, Layer::OnFoot, b"W")),
             (0.0, 1.0, 0.0, 0.0)
         );
+    }
+
+    /// The pc layout with `lines` as its `[input.keys]`.
+    fn with_lines(lines: &[(&str, &str)]) -> Layout {
+        Layout::new(&Input {
+            keys: lines
+                .iter()
+                .map(|&(key, input)| (key.to_owned(), input.to_owned()))
+                .collect(),
+            ..Default::default()
+        })
+    }
+
+    /// Whatever the lines, a key is in one row of each layer, or in none.
+    fn assert_one_row_per_key(layout: &Layout) {
+        for table in [&layout.on_foot, &layout.driving] {
+            let mut keys: Vec<u8> = table.iter().flat_map(|row| row.keys.clone()).collect();
+            let all = keys.len();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), all, "{table:?}");
+        }
+    }
+
+    #[test]
+    fn input_keys_takes_the_new_key_names() {
+        let layout = with_lines(&[
+            ("F5", "View"),
+            ("Num8", "LeftStickUp"),
+            ("Comma", "Left"),
+            ("PageDown", "Y"),
+            ("drive.NumAdd", "RightTrigger"),
+        ]);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0x74]).buttons, VIEW);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0x68]).left_y, 1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xBC]).buttons, LEFT);
+        assert_eq!(fold(&layout, Layer::Driving, &[0x22]).buttons, Y);
+        assert_eq!(fold(&layout, Layer::Driving, &[0x6B]).right_trigger, 1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0x6B]), PadState::default());
+        assert_one_row_per_key(&layout);
+        // The resync key takes them too.
+        let mut flip = Flipper::new(&Input {
+            resync: "F12".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(flip.step(&[0x7B]), Some(Layer::Driving));
+    }
+
+    /// A key named for one side takes only that side from the row for both,
+    /// which keeps the other.
+    #[test]
+    fn one_side_of_a_modifier_can_be_moved_alone() {
+        let layout = with_lines(&[("LeftShift", "B")]);
+        // On foot: left Shift reloads, right Shift still sprints.
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA1]).buttons, A);
+        // In a car both still lean: the driving row holds them.
+        let lean = fold(&layout, Layer::Driving, &[0xA0]);
+        assert_eq!((lean.left_y, lean.buttons), (1.0, 0));
+        assert_one_row_per_key(&layout);
+        // A `drive.` line takes one side of the car's row.
+        let layout = with_lines(&[("drive.LeftShift", "X")]);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA0]).buttons, X);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA0]).left_y, 0.0);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA1]).left_y, 1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA0]).buttons, A);
+        assert_one_row_per_key(&layout);
+    }
+
+    /// With a line for both sides and one for a side, the side's has the last
+    /// word, though its name sorts first.
+    #[test]
+    fn the_line_for_one_side_beats_the_line_for_both() {
+        let layout = with_lines(&[("LeftShift", "B"), ("Shift", "X")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA1]).buttons, X);
+        assert_one_row_per_key(&layout);
+        let layout = with_lines(&[("drive.LeftShift", "B"), ("drive.Shift", "X")]);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA1]).buttons, X);
+        assert_one_row_per_key(&layout);
+    }
+
+    /// Another spelling of a key the car holds leaves the car's row, as its
+    /// own name does.
+    #[test]
+    fn another_spelling_leaves_the_cars_row_alone() {
+        let layout = with_lines(&[("Control", "X"), ("Mouse1", "A")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA2]).buttons, X);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA2]).left_y, -1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0x01]).buttons, A);
+        assert_eq!(
+            fold(&layout, Layer::Driving, &[0x01]).buttons,
+            LEFT_SHOULDER
+        );
+    }
+
+    /// A line for a key the car does not hold works in both layers.
+    #[test]
+    fn a_key_the_car_does_not_hold_moves_in_both_layers() {
+        let layout = with_lines(&[("LeftAlt", "Y")]);
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            assert_eq!(fold(&layout, layer, &[0xA4]).buttons, Y);
+            assert_eq!(fold(&layout, layer, &[0xA5]).buttons, DOWN);
+        }
     }
 
     /// No `[input]` at all: WASD, the mouse, two layers.

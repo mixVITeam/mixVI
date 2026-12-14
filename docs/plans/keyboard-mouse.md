@@ -253,6 +253,25 @@ mouse_deadzone = 0.15
 - With a real pad, both drive one pad through `mac::merged` and `one_pad`; the
   last used device is tracked beside it for the prompts.
 
+### The key names
+
+`[input.keys]`, `resync` and `enter_or_leave` take these names (`mix_core::input::KEY_NAMES`):
+
+- letters and digits (`W`, `7`);
+- `Space`, `Tab`, `Esc`, `Enter`, `Backspace`, `CapsLock`, `Up`, `Down`, `Left`, `Right`, `Backquote`;
+- `Shift`, `Ctrl` and `Alt`, which are both sides, and `LeftShift`, `RightShift`, `LeftCtrl`, `RightCtrl`, `LeftAlt`, `RightAlt`, which are one;
+- `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`;
+- `Minus`, `Equals`, `LeftBracket`, `RightBracket`, `Backslash`, `Semicolon`, `Apostrophe`, `Comma`, `Period`, `Slash`, for the keys in those places on a US keyboard;
+- `F1` to `F12`;
+- `Num0` to `Num9`, `NumMultiply`, `NumAdd`, `NumSubtract`, `NumDecimal`, `NumDivide`;
+- `MouseLeft`, `MouseRight`, `MouseMiddle`, `Mouse4`, `Mouse5`.
+
+`Control`, `Escape`, `Return`, `Back`, `Mouse1` to `Mouse3` and `` ` `` are other spellings.
+
+A line with no `drive.` moves its key in both layers, except where the driving table holds that key: the car keeps its row. A line for one side takes that key out of the row for both, which keeps the other side, and where a file has a line for both and one for a side, the side's wins.
+
+On a Mac, going by Wine's macOS driver: Command arrives as `Alt` and Option as no key at all; the delete key is `Backspace`, and `Delete` is fn with it; F6 to F10 are the control hotkeys while `MIX_CONTROL_HOTKEYS=1` (the mixVI profile sets it), so a row on them does nothing; the F keys need fn unless macOS is set to use them as standard keys; and `CapsLock` arrives as a press and a release at once, so it cannot be held.
+
 ## Verification
 
 Host tests, `cargo test --workspace` on the Mac, no game and no Wine:

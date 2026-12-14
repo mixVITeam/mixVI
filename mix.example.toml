@@ -55,6 +55,16 @@ mouse_deadzone = 0.15
 
 # One line per key, to move a row of the table: "W" = "LeftStickUp",
 # "drive.W" = "RightTrigger" (the driving layer), "MouseLeft" = "RightTrigger".
+# Keys: letters and digits; Space, Tab, Esc, Enter, Backspace, CapsLock, the
+# arrows Up Down Left Right, Backquote; Shift, Ctrl and Alt for both sides, or
+# LeftShift, RightShift, LeftCtrl, RightCtrl, LeftAlt, RightAlt; Home, End,
+# PageUp, PageDown, Insert, Delete; Minus, Equals, LeftBracket, RightBracket,
+# Backslash, Semicolon, Apostrophe, Comma, Period, Slash; F1 to F12; Num0 to
+# Num9, NumMultiply, NumAdd, NumSubtract, NumDecimal, NumDivide; MouseLeft,
+# MouseRight, MouseMiddle, Mouse4, Mouse5.
+# On a Mac, Wine sends Command as Alt and nothing for Option, the delete key is
+# Backspace, F6 to F10 are the control hotkeys while MIX_CONTROL_HOTKEYS=1, and
+# CapsLock arrives as a press and release at once, so it cannot be held.
 # [input.keys]
 
 # The button prompts show keys rather than the title's Xbox pad pictures

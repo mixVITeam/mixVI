@@ -3,7 +3,8 @@
 //!
 //! The keyboard and the mouse drive the one pad the title reads, so a key
 //! stands for a pad input: `W` is the left stick on foot and the right trigger
-//! in a car. The tables here are that mapping, and the fold in
+//! in a car. The tables here are that mapping, under the names the keys have
+//! ([`KEY_NAMES`]), and the fold in
 //! `mix_hle`'s `gameinput_keys` reads these same tables, so what a key
 //! sends and what its picture says cannot drift apart.
 //!
@@ -149,6 +150,130 @@ pub enum Device {
     Pad,
 }
 
+/// Every name `[input.keys]`, `[input] resync` and `enter_or_leave`, and
+/// `MIX_KEYS` can give a key: the name, the virtual keys it stands for and
+/// what a key cap says for it. A single letter or digit is a name too
+/// ([`virtual_keys`]). A modifier without a side is both of its keys, since
+/// that is how devices report one. Punctuation is named for the key that
+/// sits there on a US keyboard.
+pub const KEY_NAMES: &[(&str, &[u8], &str)] = &[
+    ("Space", &[0x20], "Space"),
+    ("Shift", &[0xA0, 0xA1], "Shift"),
+    ("LeftShift", &[0xA0], "LShift"),
+    ("RightShift", &[0xA1], "RShift"),
+    ("Ctrl", &[0xA2, 0xA3], "Ctrl"),
+    ("LeftCtrl", &[0xA2], "LCtrl"),
+    ("RightCtrl", &[0xA3], "RCtrl"),
+    ("Alt", &[0xA4, 0xA5], "Alt"),
+    ("LeftAlt", &[0xA4], "LAlt"),
+    ("RightAlt", &[0xA5], "RAlt"),
+    ("Tab", &[0x09], "Tab"),
+    ("Esc", &[0x1B], "Esc"),
+    ("Enter", &[0x0D], "Enter"),
+    ("Backspace", &[0x08], "Backspace"),
+    ("CapsLock", &[0x14], "Caps"),
+    ("Up", &[0x26], "Up"),
+    ("Down", &[0x28], "Down"),
+    ("Left", &[0x25], "Left"),
+    ("Right", &[0x27], "Right"),
+    ("Home", &[0x24], "Home"),
+    ("End", &[0x23], "End"),
+    ("PageUp", &[0x21], "PgUp"),
+    ("PageDown", &[0x22], "PgDn"),
+    ("Insert", &[0x2D], "Ins"),
+    ("Delete", &[0x2E], "Del"),
+    // The layout's default resync key.
+    ("Backquote", &[0xC0], "`"),
+    ("Minus", &[0xBD], "-"),
+    ("Equals", &[0xBB], "="),
+    ("LeftBracket", &[0xDB], "["),
+    ("RightBracket", &[0xDD], "]"),
+    ("Backslash", &[0xDC], "\\"),
+    ("Semicolon", &[0xBA], ";"),
+    ("Apostrophe", &[0xDE], "'"),
+    ("Comma", &[0xBC], ","),
+    ("Period", &[0xBE], "."),
+    ("Slash", &[0xBF], "/"),
+    ("F1", &[0x70], "F1"),
+    ("F2", &[0x71], "F2"),
+    ("F3", &[0x72], "F3"),
+    ("F4", &[0x73], "F4"),
+    ("F5", &[0x74], "F5"),
+    ("F6", &[0x75], "F6"),
+    ("F7", &[0x76], "F7"),
+    ("F8", &[0x77], "F8"),
+    ("F9", &[0x78], "F9"),
+    ("F10", &[0x79], "F10"),
+    ("F11", &[0x7A], "F11"),
+    ("F12", &[0x7B], "F12"),
+    ("Num0", &[0x60], "Num0"),
+    ("Num1", &[0x61], "Num1"),
+    ("Num2", &[0x62], "Num2"),
+    ("Num3", &[0x63], "Num3"),
+    ("Num4", &[0x64], "Num4"),
+    ("Num5", &[0x65], "Num5"),
+    ("Num6", &[0x66], "Num6"),
+    ("Num7", &[0x67], "Num7"),
+    ("Num8", &[0x68], "Num8"),
+    ("Num9", &[0x69], "Num9"),
+    ("NumMultiply", &[0x6A], "Num*"),
+    ("NumAdd", &[0x6B], "Num+"),
+    ("NumSubtract", &[0x6D], "Num-"),
+    ("NumDecimal", &[0x6E], "Num."),
+    ("NumDivide", &[0x6F], "Num/"),
+    ("MouseLeft", &[0x01], "LMB"),
+    ("MouseRight", &[0x02], "RMB"),
+    ("MouseMiddle", &[0x04], "MMB"),
+    ("Mouse4", &[0x05], "M4"),
+    ("Mouse5", &[0x06], "M5"),
+];
+
+/// Other spellings of a name in [`KEY_NAMES`].
+const KEY_ALIASES: &[(&str, &str)] = &[
+    ("Control", "Ctrl"),
+    ("Escape", "Esc"),
+    ("Return", "Enter"),
+    ("Back", "Backspace"),
+    ("Quote", "Backquote"),
+    ("`", "Backquote"),
+    ("Mouse1", "MouseLeft"),
+    ("Mouse2", "MouseRight"),
+    ("Mouse3", "MouseMiddle"),
+];
+
+/// The names that are one character: a letter or a digit, in either case.
+const SINGLES: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// The row of [`KEY_NAMES`] `name` spells, by any spelling.
+fn key_name(name: &str) -> Option<&'static (&'static str, &'static [u8], &'static str)> {
+    let name = KEY_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == name)
+        .map_or(name, |&(_, of)| of);
+    KEY_NAMES.iter().find(|(named, ..)| *named == name)
+}
+
+/// The letter or digit `name` is, as [`SINGLES`] has it.
+fn single(name: &str) -> Option<&'static str> {
+    let &[byte] = name.as_bytes() else {
+        return None;
+    };
+    let upper = byte.to_ascii_uppercase();
+    let at = SINGLES.bytes().position(|known| known == upper)?;
+    SINGLES.get(at..=at)
+}
+
+/// The virtual keys a key's name stands for, or `None` for no key.
+#[must_use]
+pub fn virtual_keys(name: &str) -> Option<Vec<u8>> {
+    let name = name.trim();
+    match single(name) {
+        // A letter's and a digit's virtual key is its ASCII code.
+        Some(one) => Some(one.as_bytes().to_vec()),
+        None => key_name(name).map(|&(_, keys, _)| keys.to_vec()),
+    }
+}
+
 /// On foot: the base table (`docs/plans/keyboard-mouse.md`, "The layout").
 pub const ON_FOOT: [(&str, PadInput); 29] = [
     ("W", stick(Axis::LeftY, 1)),
@@ -227,40 +352,12 @@ const MOUSE_TURNS: [PadInput; 4] = [
 ];
 
 /// What a key cap says for the row `name`: a mouse button as `LMB`, a letter
-/// as itself. `None` for a name no cap says (a row `[input.keys]` added), so
-/// that icon keeps the title's own picture.
+/// or a digit as itself, any other key as [`KEY_NAMES`] has it. `None` for a
+/// name that is no key, so that icon keeps the title's own picture.
 #[must_use]
 pub fn cap_name(name: &str) -> Option<&'static str> {
-    const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    let cap = match name.trim() {
-        "MouseLeft" => "LMB",
-        "MouseRight" => "RMB",
-        "MouseMiddle" => "MMB",
-        "Mouse4" => "M4",
-        "Mouse5" => "M5",
-        "Space" => "Space",
-        "Shift" => "Shift",
-        "Ctrl" | "Control" => "Ctrl",
-        "Alt" => "Alt",
-        "Tab" => "Tab",
-        "Esc" | "Escape" => "Esc",
-        "Enter" | "Return" => "Enter",
-        "Backspace" | "Back" => "Backspace",
-        "Up" => "Up",
-        "Down" => "Down",
-        "Left" => "Left",
-        "Right" => "Right",
-        single => {
-            let letter = single
-                .as_bytes()
-                .first()
-                .filter(|_| single.len() == 1)?
-                .to_ascii_uppercase();
-            let at = LETTERS.bytes().position(|known| known == letter)?;
-            LETTERS.get(at..=at)?
-        }
-    };
-    Some(cap)
+    let name = name.trim();
+    single(name).or_else(|| key_name(name).map(|&(_, _, cap)| cap))
 }
 
 /// The key caps `layer` has in the `pc` layout, one per pad input: the first
@@ -467,8 +564,8 @@ mod tests {
         button, stick, trigger,
     };
     use super::{
-        Device, Layer, PadInput, ProbeSource, SignalProbe, cap_name, device, label, labels, layer,
-        rows, set_device, set_layer,
+        Device, KEY_ALIASES, KEY_NAMES, Layer, PadInput, ProbeSource, SignalProbe, cap_name,
+        device, label, labels, layer, rows, set_device, set_layer, virtual_keys,
     };
 
     #[test]
@@ -644,6 +741,108 @@ mod tests {
         // And the row keeps its place, with the driving input.
         let w = on_foot.iter().position(|&(name, _)| name == "W").unwrap();
         assert_eq!(driving[w], ("W", trigger(false)));
+    }
+
+    /// The names added for the keys `[input.keys]` could not say: each is one
+    /// Windows virtual key, and the modifiers without a side still are both.
+    #[test]
+    fn every_key_name_stands_for_its_windows_virtual_keys() {
+        for (name, keys) in [
+            ("F1", vec![0x70]),
+            ("F2", vec![0x71]),
+            ("F3", vec![0x72]),
+            ("F4", vec![0x73]),
+            ("F5", vec![0x74]),
+            ("F6", vec![0x75]),
+            ("F7", vec![0x76]),
+            ("F8", vec![0x77]),
+            ("F9", vec![0x78]),
+            ("F10", vec![0x79]),
+            ("F11", vec![0x7A]),
+            ("F12", vec![0x7B]),
+            ("Num0", vec![0x60]),
+            ("Num1", vec![0x61]),
+            ("Num2", vec![0x62]),
+            ("Num3", vec![0x63]),
+            ("Num4", vec![0x64]),
+            ("Num5", vec![0x65]),
+            ("Num6", vec![0x66]),
+            ("Num7", vec![0x67]),
+            ("Num8", vec![0x68]),
+            ("Num9", vec![0x69]),
+            ("NumMultiply", vec![0x6A]),
+            ("NumAdd", vec![0x6B]),
+            ("NumSubtract", vec![0x6D]),
+            ("NumDecimal", vec![0x6E]),
+            ("NumDivide", vec![0x6F]),
+            ("Minus", vec![0xBD]),
+            ("Equals", vec![0xBB]),
+            ("LeftBracket", vec![0xDB]),
+            ("RightBracket", vec![0xDD]),
+            ("Backslash", vec![0xDC]),
+            ("Semicolon", vec![0xBA]),
+            ("Apostrophe", vec![0xDE]),
+            ("Comma", vec![0xBC]),
+            ("Period", vec![0xBE]),
+            ("Slash", vec![0xBF]),
+            ("CapsLock", vec![0x14]),
+            ("Home", vec![0x24]),
+            ("End", vec![0x23]),
+            ("PageUp", vec![0x21]),
+            ("PageDown", vec![0x22]),
+            ("Insert", vec![0x2D]),
+            ("Delete", vec![0x2E]),
+            ("LeftShift", vec![0xA0]),
+            ("RightShift", vec![0xA1]),
+            ("LeftCtrl", vec![0xA2]),
+            ("RightCtrl", vec![0xA3]),
+            ("LeftAlt", vec![0xA4]),
+            ("RightAlt", vec![0xA5]),
+            // What the names that were there before stand for has not moved.
+            ("Shift", vec![0xA0, 0xA1]),
+            ("Ctrl", vec![0xA2, 0xA3]),
+            ("Alt", vec![0xA4, 0xA5]),
+            ("Control", vec![0xA2, 0xA3]),
+            ("Escape", vec![0x1B]),
+            ("Return", vec![0x0D]),
+            ("Back", vec![0x08]),
+            ("`", vec![0xC0]),
+            ("Quote", vec![0xC0]),
+            ("Mouse1", vec![0x01]),
+            ("MouseRight", vec![0x02]),
+            ("Mouse5", vec![0x06]),
+            ("w", vec![b'W']),
+            ("7", vec![b'7']),
+            (" Space ", vec![0x20]),
+        ] {
+            assert_eq!(virtual_keys(name), Some(keys), "{name}");
+        }
+        for name in ["", "F13", "Num10", "Shift+W", "space", "None", "Menu"] {
+            assert_eq!(virtual_keys(name), None, "{name:?}");
+        }
+    }
+
+    /// A key has one name of its own, which a cap can say: no name is listed
+    /// twice, no two names stand for the same keys, and each name, and each
+    /// other spelling of one, has a cap.
+    #[test]
+    fn every_key_name_is_listed_once_and_has_a_cap() {
+        for (at, &(name, keys, cap)) in KEY_NAMES.iter().enumerate() {
+            for &(other, other_keys, _) in &KEY_NAMES[at + 1..] {
+                assert_ne!(name, other);
+                assert_ne!(keys, other_keys, "{name} and {other}");
+            }
+            assert!(!cap.is_empty() && cap.is_ascii(), "{name} -> {cap}");
+            assert_eq!(cap_name(name), Some(cap));
+        }
+        for &(alias, of) in KEY_ALIASES {
+            assert_eq!(virtual_keys(alias), virtual_keys(of), "{alias}");
+            assert_eq!(cap_name(alias), cap_name(of), "{alias}");
+            assert!(cap_name(of).is_some(), "{of}");
+        }
+        assert_eq!(cap_name("RightShift"), Some("RShift"));
+        assert_eq!(cap_name("Minus"), Some("-"));
+        assert_eq!(cap_name("7"), Some("7"));
     }
 
     #[test]

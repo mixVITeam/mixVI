@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Keys and key prompts (14 December 2026)
+
+`[input.keys]` in `mix.toml` can name function keys, the number pad, punctuation, the Home to Delete block and one side of Shift, Ctrl or Alt. A line for one side takes that key from the row for both. [Key names](docs/plans/keyboard-mouse.md#the-key-names)
+
 ## Ready texture queue reuse (12 December 2026)
 
 The opt-in queue keeps undrained work in place and rescans when a newly completed change supersedes an earlier one. Both visible replays reached the prison cell. Transition staging fell by 933 MiB and the cell frame intervals improved, while the longest stall over the full replay grew. [Measurements](docs/reproduce-mixvi.md#reuse-the-ready-texture-upload-queue)
