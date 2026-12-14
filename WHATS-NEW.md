@@ -6,7 +6,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 ## Keys and key prompts (14 December 2026)
 
-`[input.keys]` in `mix.toml` can name function keys, the number pad, punctuation, the Home to Delete block and one side of Shift, Ctrl or Alt. A line for one side takes that key from the row for both, and `"None"` frees a key. [Key names](docs/plans/keyboard-mouse.md#the-key-names)
+`[input.keys]` in `mix.toml` can name function keys, the number pad, punctuation, the Home to Delete block and one side of Shift, Ctrl or Alt. A line for one side takes that key from the row for both, and `"None"` frees a key. The key caps in the button prompts show the keys you bind. [Key names](docs/plans/keyboard-mouse.md#the-key-names)
 
 ## Ready texture queue reuse (12 December 2026)
 

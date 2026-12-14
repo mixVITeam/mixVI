@@ -71,6 +71,7 @@ mouse_deadzone = 0.15
 
 # The button prompts show keys rather than the title's Xbox pad pictures
 # (docs/plans/key-prompts.md). A cap says the key of the layer in force, since
-# one picture cannot say both `W` the left stick and `W` the right trigger.
+# one picture cannot say both `W` the left stick and `W` the right trigger, and
+# the key you bound in [input.keys] rather than a default one that does the same.
 # There is no key for it here: env: MIX_KEY_PROMPTS=0 leaves the title's
 # own pictures, as the switch does everywhere it is unset.

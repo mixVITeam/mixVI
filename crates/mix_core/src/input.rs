@@ -8,16 +8,17 @@
 //! `mix_hle`'s `gameinput_keys` reads these same tables, so what a key
 //! sends and what its picture says cannot drift apart.
 //!
-//! Two things the prompt redraw needs and cannot ask the runtime for: the
-//! layer in force and the device the prompts belong to. `gameinput` writes
-//! them where it already knows them (the flip, and the last device to send a
-//! real input), one atomic each, so a redraw on the loading thread reads them
-//! without a lock and `mix_game` needs no `mix_hle`.
+//! Three things the prompt redraw needs and cannot ask the runtime for: the
+//! layer in force, the device the prompts belong to, and the rows with
+//! `[input.keys]` over the tables. `gameinput` writes them where it already
+//! knows them (the flip, the last device to send a real input, and the
+//! hand-over of `[input]`), one atomic each and the rows once, so a redraw on
+//! the loading thread reads them without a lock and `mix_game` needs no
+//! `mix_hle`.
 //!
 //! No host calls here: the tables and the labels are plain data, tested on the
 //! host beside them.
 
-#[cfg(windows)]
 use std::sync::OnceLock;
 #[cfg(windows)]
 use std::sync::atomic::AtomicU32;
@@ -362,9 +363,10 @@ pub fn cap_name(name: &str) -> Option<&'static str> {
 
 /// The key caps `layer` has in the `pc` layout, one per pad input: the first
 /// row of the layer that names an input wins, as the fold sends both, and the
-/// mouse sits on the right stick, which no key turns. Empty when the prompts
-/// belong to a pad, which keeps its own pictures, and in the `console` layout,
-/// whose keys are not these.
+/// mouse sits on the right stick, which no key turns. The rows are those
+/// `gameinput` published, `[input.keys]` and all (`set_cap_rows`). Empty when
+/// the prompts belong to a pad, which keeps its own pictures, and in the
+/// `console` layout, whose keys are not these.
 #[must_use]
 pub fn labels(device: Device, layer: Layer) -> Vec<(PadInput, &'static str)> {
     labels_in(layout(), device, layer)
@@ -381,8 +383,23 @@ fn labels_in(layout: Layout, device: Device, layer: Layer) -> Vec<(PadInput, &'s
     if device == Device::Pad || layout == Layout::Console {
         return Vec::new();
     }
+    match CAP_ROWS.get() {
+        Some(published) => {
+            let rows = &published[usize::from(layer == Layer::Driving)];
+            caps(rows.iter().map(|(name, input)| (name.as_str(), *input)))
+        }
+        None => caps(rows(layer)),
+    }
+}
+
+/// The cap each pad input of `rows` (key name and input) gets: the first row
+/// that names it, and `Mouse` on the right stick where none does.
+#[must_use]
+pub fn caps<'a>(
+    rows: impl IntoIterator<Item = (&'a str, PadInput)>,
+) -> Vec<(PadInput, &'static str)> {
     let mut found: Vec<(PadInput, &'static str)> = Vec::new();
-    for (name, input) in rows(layer) {
+    for (name, input) in rows {
         let Some(cap) = cap_name(name) else {
             continue;
         };
@@ -545,6 +562,17 @@ impl SignalProbe {
 /// Records the layout in force.
 pub fn set_layout(layout: Layout) {
     LAYOUT.store(u8::from(layout == Layout::Console), Ordering::Relaxed);
+}
+
+/// The rows the caps read, on foot and driving: those `gameinput` reads keys
+/// by, with `[input.keys]` over the tables. Unset, the tables themselves.
+static CAP_ROWS: OnceLock<[Vec<(String, PadInput)>; 2]> = OnceLock::new();
+
+/// Records each layer's rows (key name and pad input) as the fold reads them,
+/// in the order a cap takes them: the first that names an input says the key.
+/// The first call holds, as the `[input]` section is handed over once.
+pub fn set_cap_rows(on_foot: Vec<(String, PadInput)>, driving: Vec<(String, PadInput)>) {
+    let _ = CAP_ROWS.set([on_foot, driving]);
 }
 
 /// Records the layer in force.
@@ -843,6 +871,18 @@ mod tests {
         assert_eq!(cap_name("RightShift"), Some("RShift"));
         assert_eq!(cap_name("Minus"), Some("-"));
         assert_eq!(cap_name("7"), Some("7"));
+    }
+
+    #[test]
+    fn a_cap_says_the_first_row_that_names_the_input() {
+        let found = super::caps([
+            ("Thumb", button(A)),
+            ("CapsLock", button(A)),
+            ("Shift", button(A)),
+        ]);
+        assert_eq!(found.first(), Some(&(button(A), "Caps")));
+        // Then the mouse's four ways of the right stick, and no more for A.
+        assert_eq!(found.len(), 5);
     }
 
     #[test]

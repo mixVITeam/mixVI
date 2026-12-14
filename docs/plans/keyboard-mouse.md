@@ -278,6 +278,10 @@ On a Mac, going by Wine's macOS driver: Command arrives as `Alt` and Option as n
 
 To move a row, give the new key the input and give the old key `"None"`. A key the driving table holds needs a `drive.` line of its own if the car is to keep it: `"W" = "None"` alone takes the throttle off `W` as well.
 
+### The key caps
+
+The key caps in the button prompts read the same rows as the fold, so a moved key shows on its cap. Where several keys send one input, the cap says the one a line bound, and else the first in the table.
+
 ## Verification
 
 Host tests, `cargo test --workspace` on the Mac, no game and no Wine:
