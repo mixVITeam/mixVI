@@ -120,6 +120,8 @@ On foot:
 | Down, Left arrows | d-pad down, left | |
 | Esc, P | Menu | pause, map (pointer released on Esc) |
 | Enter, Backspace, arrows | A, B, d-pad | menus |
+| M, T | View, d-pad up | camera (as V), phone (as Up) |
+| Z, Alt, G | d-pad down, down, left | as the Down and Left arrows |
 
 Driving (only these rows change; the rest stay as on foot):
 
@@ -134,6 +136,8 @@ Driving (only these rows change; the rest stay as on foot):
 | E | left stick click | horn |
 | Q | d-pad left | radio |
 | H | d-pad right | headlights |
+| X | A | the A button, which Shift gives up to leaning |
+| Tab | X | switch weapon |
 
 Switching:
 
@@ -281,6 +285,10 @@ To move a row, give the new key the input and give the old key `"None"`. A key t
 ### The key caps
 
 The key caps in the button prompts read the same rows as the fold, so a moved key shows on its cap. Where several keys send one input, the cap says the one a line bound, and else the first in the table.
+
+### The layout as data
+
+`tools/macos/input-layout.json` holds the default layout for mixLauncher's Keys page: a `version` (the file's shape, not its rows); `layers.on_foot` and `layers.driving`, each row a `key`, the pad `input` it sends and an `action` name; the `keys` that `[input.keys]` takes (other spellings aside); and the `pad_inputs` a line can give them. `driving` lists the rows a car changes, and a key it does not name works as on foot. The `console` layout is not in it. It is generated from `mix_core::input`, and a test fails when the file is behind: `MIX_WRITE_INPUT_LAYOUT=1 cargo test -p mix_core input_layout` writes it.
 
 ## Verification
 

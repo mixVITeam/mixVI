@@ -26,6 +26,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::config::Layout;
 
+/// `tools/macos/input-layout.json`, generated from the tables below.
+#[cfg(test)]
+mod published;
+
 // The pad's buttons, by the bit `gameinput` reports them with: the title maps
 // each bit to one of its own pad buttons.
 pub const MENU: u32 = 0x1;
