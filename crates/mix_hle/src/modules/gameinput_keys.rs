@@ -125,6 +125,27 @@ fn rows(table: &[(&str, PadInput)]) -> Vec<Row> {
         .collect()
 }
 
+/// Takes `keys` from every row but the one at `but`, and drops the rows left
+/// with no key.
+fn release(rows: &mut Vec<Row>, keys: &[u8], but: Option<usize>) {
+    for (index, row) in rows.iter_mut().enumerate() {
+        if Some(index) != but {
+            row.release(keys);
+        }
+    }
+    rows.retain(|row| !row.keys.is_empty());
+}
+
+/// One `[input.keys]` line: the key it names, and what that key is to send, if
+/// anything.
+struct Line {
+    driving: bool,
+    name: String,
+    keys: Vec<u8>,
+    /// `None` for `"None"`: the key sends nothing.
+    input: Option<PadInput>,
+}
+
 /// Puts `row` among `rows`: the row of that name is replaced, else the row
 /// whose keys are the same — `[input.keys]` names a key, and an alias in
 /// `virtual_keys` (`"Escape"` for `"Esc"`) moves that row rather than adding a
@@ -147,12 +168,7 @@ fn set(rows: &mut Vec<Row>, row: Row) {
             rows.len() - 1
         }
     };
-    for (index, other) in rows.iter_mut().enumerate() {
-        if index != at {
-            other.release(&taken);
-        }
-    }
-    rows.retain(|row| !row.keys.is_empty());
+    release(rows, &taken, Some(at));
 }
 
 /// The `[input]` layout: the two layers' tables, and whether the layer flips.
@@ -214,7 +230,9 @@ impl Layout {
     /// `[input.keys]`: one line per key, `drive.` for the driving layer. The
     /// lines for both layers come first and the `drive.` ones over them, and
     /// among each the lines for both sides of a modifier before those for one,
-    /// so that the narrower line has the last word.
+    /// so that the narrower line has the last word. `"None"` frees a key: in
+    /// both layers unless a `drive.` line binds it, or with `drive.` only in a
+    /// car, where it does not fall back to its on-foot row.
     fn overridden(&mut self, keys: &BTreeMap<String, String>) {
         let mut lines = Vec::new();
         for (name, input) in keys {
@@ -222,7 +240,11 @@ impl Layout {
                 Some(key) => (key.trim(), true),
                 None => (name.trim(), false),
             };
-            let Some(input) = PadInput::from_name(input) else {
+            let input = if input.trim().eq_ignore_ascii_case("None") {
+                None
+            } else if let Some(input) = PadInput::from_name(input) {
+                Some(input)
+            } else {
                 tracing::warn!(
                     key = name,
                     value = input,
@@ -244,21 +266,36 @@ impl Layout {
                 );
                 continue;
             }
-            let row = Row {
+            lines.push(Line {
+                driving,
                 name: name.to_owned(),
                 keys,
                 input,
-            };
-            lines.push((driving, row));
+            });
         }
-        lines.sort_by_key(|(driving, row)| (*driving, Reverse(row.keys.len())));
-        // A driving row holds its key in a car whatever a line says on foot.
-        let held: Vec<u8> = driving_rows()
+        // Among lines of one width, the ones that free a key go first.
+        lines.sort_by_key(|line| (line.driving, Reverse(line.keys.len()), line.input.is_some()));
+        // A driving row holds its key in a car whatever a line says on foot,
+        // until a line frees the key.
+        let mut held: Vec<u8> = driving_rows()
             .into_iter()
             .flat_map(|row| row.keys)
             .collect();
-        for (driving, row) in lines {
-            if driving {
+        for line in lines {
+            let Some(input) = line.input else {
+                if !line.driving {
+                    release(&mut self.on_foot, &line.keys, None);
+                    held.retain(|key| !line.keys.contains(key));
+                }
+                release(&mut self.driving, &line.keys, None);
+                continue;
+            };
+            let row = Row {
+                name: line.name,
+                keys: line.keys,
+                input,
+            };
+            if line.driving {
                 set(&mut self.driving, row);
                 continue;
             }
@@ -926,6 +963,77 @@ mod tests {
             assert_eq!(fold(&layout, layer, &[0xA4]).buttons, Y);
             assert_eq!(fold(&layout, layer, &[0xA5]).buttons, DOWN);
         }
+    }
+
+    /// `"None"` frees a key in both layers, unless a `drive.` line binds it in
+    /// a car.
+    #[test]
+    fn none_frees_a_key_in_both_layers() {
+        let layout = with_lines(&[("R", "None"), ("W", "None"), ("Escape", "None")]);
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            for key in [b'R', b'W', 0x1B] {
+                assert_eq!(
+                    fold(&layout, layer, &[key]),
+                    PadState::default(),
+                    "{key:#x}"
+                );
+            }
+            // The other keys of the row's input still send it.
+            assert_eq!(fold(&layout, layer, b"P").buttons, MENU);
+        }
+        assert_one_row_per_key(&layout);
+        let layout = with_lines(&[("W", "None"), ("drive.W", "RightTrigger")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"W"), PadState::default());
+        assert_eq!(fold(&layout, Layer::Driving, b"W").right_trigger, 1.0);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"S").left_y, -1.0);
+    }
+
+    /// `drive.<key> = "None"` frees the key in a car only, and it does not fall
+    /// back to its on-foot row there.
+    #[test]
+    fn drive_none_frees_a_key_in_a_car_only() {
+        // R has no driving row, so a car reads its on-foot one; W has one.
+        let layout = with_lines(&[("drive.R", "None"), ("drive.W", "None")]);
+        assert_eq!(fold(&layout, Layer::Driving, b"R"), PadState::default());
+        assert_eq!(fold(&layout, Layer::Driving, b"W"), PadState::default());
+        assert_eq!(fold(&layout, Layer::OnFoot, b"R").buttons, B);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"W").left_y, 1.0);
+        // It wins over a line for both layers that binds the key.
+        let layout = with_lines(&[("R", "X"), ("drive.R", "None")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"R").buttons, X);
+        assert_eq!(fold(&layout, Layer::Driving, b"R"), PadState::default());
+    }
+
+    #[test]
+    fn none_can_free_one_side_of_a_modifier() {
+        let layout = with_lines(&[("LeftShift", "None")]);
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            assert_eq!(fold(&layout, layer, &[0xA0]), PadState::default());
+        }
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA1]).buttons, A);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA1]).left_y, 1.0);
+        assert_one_row_per_key(&layout);
+        // With both Shifts freed the car's lean row is gone, so the new line
+        // for one of them works in a car too.
+        let layout = with_lines(&[("Shift", "None"), ("LeftShift", "B")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA0]).buttons, B);
+        assert_eq!(fold(&layout, Layer::Driving, &[0xA1]), PadState::default());
+        assert_one_row_per_key(&layout);
+    }
+
+    /// The value is read in any case, and the console layout's rows go too.
+    #[test]
+    fn none_is_read_in_any_case_and_in_the_console_layout() {
+        let layout = with_lines(&[("R", "none")]);
+        assert_eq!(fold(&layout, Layer::OnFoot, b"R"), PadState::default());
+        let console = Layout::new(&Input {
+            layout: Configured::Console,
+            keys: [("W".to_owned(), "NONE".to_owned())].into(),
+            ..Default::default()
+        });
+        assert_eq!(fold(&console, Layer::OnFoot, b"W"), PadState::default());
+        assert_eq!(fold(&console, Layer::OnFoot, b"S").left_y, -1.0);
     }
 
     /// No `[input]` at all: WASD, the mouse, two layers.

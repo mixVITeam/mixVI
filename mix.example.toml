@@ -55,6 +55,8 @@ mouse_deadzone = 0.15
 
 # One line per key, to move a row of the table: "W" = "LeftStickUp",
 # "drive.W" = "RightTrigger" (the driving layer), "MouseLeft" = "RightTrigger".
+# "None" frees a key instead of binding it: "R" = "None" on foot and in a car
+# (a drive.R line can bind it there), "drive.W" = "None" in a car only.
 # Keys: letters and digits; Space, Tab, Esc, Enter, Backspace, CapsLock, the
 # arrows Up Down Left Right, Backquote; Shift, Ctrl and Alt for both sides, or
 # LeftShift, RightShift, LeftCtrl, RightCtrl, LeftAlt, RightAlt; Home, End,

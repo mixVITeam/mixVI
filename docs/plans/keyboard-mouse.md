@@ -272,6 +272,12 @@ A line with no `drive.` moves its key in both layers, except where the driving t
 
 On a Mac, going by Wine's macOS driver: Command arrives as `Alt` and Option as no key at all; the delete key is `Backspace`, and `Delete` is fn with it; F6 to F10 are the control hotkeys while `MIX_CONTROL_HOTKEYS=1` (the mixVI profile sets it), so a row on them does nothing; the F keys need fn unless macOS is set to use them as standard keys; and `CapsLock` arrives as a press and a release at once, so it cannot be held.
 
+### Freeing a key
+
+`"None"` frees a key instead of binding it. `"R" = "None"` takes `R` out of both layers, on foot and in a car, unless a `drive.R` line binds it there. `"drive.W" = "None"` takes `W` out of the car only, where it does not fall back to its on-foot row. Other keys that send the same input still do, so `"Escape" = "None"` leaves `P` as Menu, and `"LeftShift" = "None"` frees the left key alone.
+
+To move a row, give the new key the input and give the old key `"None"`. A key the driving table holds needs a `drive.` line of its own if the car is to keep it: `"W" = "None"` alone takes the throttle off `W` as well.
+
 ## Verification
 
 Host tests, `cargo test --workspace` on the Mac, no game and no Wine:
