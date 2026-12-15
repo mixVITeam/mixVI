@@ -12,6 +12,10 @@ On Macs under 24 GB the launcher no longer leaves out the reflection resolve. Wi
 
 The opt-in queue keeps undrained work in place and rescans when a newly completed change supersedes an earlier one. Both visible replays reached the prison cell. Transition staging fell by 933 MiB and the cell frame intervals improved, while the longest stall over the full replay grew. [Measurements](docs/reproduce-mixvi.md#reuse-the-ready-texture-upload-queue)
 
+## Launcher presets (14 December 2026)
+
+`MIX_SET=<name>` loads a small file of settings from `tools/macos/sets/`. The first, `m1-pro`, holds the settings measured on a MacBook Pro M1 Pro with 16 GB, at about 10 fps median in gameplay. A variable that is already set still wins over the preset, and nothing changes while `MIX_SET` is unset. [Presets](docs/macos.md#presets)
+
 ## Strict Metal archive validation (12 December 2026)
 
 The standard native Metal profile on the base M4 running macOS 26 or later uses the Metal 4 vertex and mesh archive writers and prepares the packed graphics records. The launcher checks the writer's counters before opening the title and can recheck the same cache once when the first pass omits its report. A launch with the new defaults prepared 28,163 of 28,164 records in 27.8 seconds with zero failed writes, skips or drops. The preparation window keeps the unresolved record on cache reuse. [Archive validation](docs/reproduce-mixvi.md#metal-4-pipeline-preparation)

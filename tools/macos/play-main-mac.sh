@@ -5,6 +5,7 @@
 # To warm the same settings before a run: --prebuild <shader pack> [--jobs N]
 # Set MIX_PREWARM=1 to require a prepared native Metal cache before play.
 # Any switch you set yourself before running this wins over the defaults below.
+# MIX_SET=<name> loads a preset of them from tools/macos/sets/.
 mode=run
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -21,6 +22,42 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 # wineserver each. WINEMSYNC=0 turns it off. A wineserver already running without it refuses a process with it:
 # quit Wine (wineserver -k) first.
 d WINEMSYNC 1
+
+# MIX_SET=<name> loads tools/macos/sets/<name>.txt, one MIX_NAME=value a line.
+# Each goes through d ahead of every default below, so a value you export (or
+# mixLauncher does) wins and the preset beats the launcher's own
+# (docs/macos.md, "Presets").
+if [ -n "${MIX_SET:-}" ]; then
+  preset="$(dirname "$0")/sets/$MIX_SET.txt"
+  # Spelled out: in a UTF-8 locale macOS's sh lets [a-z] match capitals too.
+  case "$MIX_SET" in
+    *[!abcdefghijklmnopqrstuvwxyz0123456789-]*) preset= ;;
+  esac
+  if [ ! -f "$preset" ]; then
+    echo "play-main-mac.sh: MIX_SET=$MIX_SET: no such preset (names are a-z, 0-9 and -); nothing applied" >&2
+  else
+    number=0 given=0 kept=0
+    while read -r line || [ -n "$line" ]; do
+      number=$((number + 1))
+      case "$line" in
+        '' | '#'*) continue ;;
+        MIX_*=*) name="${line%%=*}" ;;
+        *) name= ;;
+      esac
+      # d evals the name, so only these characters may reach it.
+      case "${name#MIX_}" in
+        '' | *[!ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_]*)
+          echo "play-main-mac.sh: preset $MIX_SET: line $number is not MIX_NAME=value; skipped" >&2
+          continue ;;
+      esac
+      if eval "[ -n \"\${$name+x}\" ]"; then kept=$((kept + 1)); else given=$((given + 1)); fi
+      d "$name" "${line#*=}"
+    done < "$preset"
+    summary="$given settings"
+    [ "$kept" = 0 ] || summary="$summary, $kept already set"
+    echo "play-main-mac.sh: preset $MIX_SET: $summary" >&2
+  fi
+fi
 
 # MetalWatch v3.7. Keep both benchmark arms on the same Series S setup.
 if [ "${MIX_PLAYBOOK:-0}" = 1 ] || [ "${MIX_PLAYBOOK_BENCH:-0}" = 1 ]; then

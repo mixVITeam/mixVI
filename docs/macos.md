@@ -448,12 +448,44 @@ The switch asks through a library of its own, `tools/macos/thread-qos.sh` (`mix_
 
 A thread the title's C runtime makes with `_beginthreadex` is not covered: it calls Wine's `CreateThread` through Wine's own import table, not the title's.
 
+## Presets
+
+A preset is a small text file of settings in `tools/macos/sets/`. `MIX_SET=<name>` makes `play-main-mac.sh` load `tools/macos/sets/<name>.txt`, and nothing changes while it is unset.
+
+```bash
+MIX_SET=m1-pro tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
+```
+
+| Preset | Settings measured on |
+| --- | --- |
+| `m1-pro` | MacBook Pro M1 Pro with 16 GB, macOS 27.2.1, December 2026: about 10 fps median in gameplay |
+
+Which value wins, first to last:
+
+1. A variable that is already set: in your shell, by mixLauncher's fields or by its override box.
+2. The preset.
+3. The defaults of the mixVI profile and the launcher.
+
+The launcher prints one line, such as `preset m1-pro: 10 settings`, and adds how many were already set when some were.
+
+The file holds one `MIX_NAME=value` a line. A line that starts with `#` is a comment. A value is taken as written, so it gets no quotes and no comment after it. Any other line is skipped with a warning. A preset's name uses `a` to `z`, `0` to `9` and `-`; with any other name, or one that has no file, the launcher warns and applies nothing.
+
+Two comment lines are for mixLauncher, and the launcher script ignores them:
+
+```
+# label: M1 Pro (16 GB)
+# mixlauncher: console=series-s titleOutput=1280x720 upscale=1920x1080 frameGen=0
+```
+
+`label` is the name for a menu. `mixlauncher` holds the values for the app's own fields. A preset cannot choose the console, because that is a launch option (`--console series-s`) rather than a setting.
+
 ## Optional switches for slow storage, low memory and speed
 
 None of these changes the default. Each is read from the environment when the game starts, and all of them are tools for testers, so please post what you see on #131 or #135 when you try one.
 
 | Switch | What it does |
 | --- | --- |
+| `MIX_SET=<name>` | Off unless set. `play-main-mac.sh` loads the settings in `tools/macos/sets/<name>.txt`. A variable already set wins over them, and they win over the launcher's defaults. [Presets](#presets) |
 | `MIX_MOUSE_SENSITIVITY=<number>` | The mouse's sensitivity, over `[input] mouse_sensitivity` in `mix.toml` (0.05 to 10; the file's number stays if this is nonsense). 1.0 is full stick deflection from 60 px of motion between two reads of the pad. See "Controls". |
 | `MIX_NO_HANG_WATCHDOG=1` | Turns off the title's hang watchdog. Once a second it crashes the title on purpose when a thread's heartbeat is too old or the main thread has not finished a frame for 30 checks, and a world load from slow storage outlasts that (#135). It applies only to the known Series build 1.0.2.1 and only where the original bytes match. |
 | `MIX_METAL_FINE_EPOCHS=0` | **On unless it reads `0`.** A recorded segment keeps the title addresses it resolved while none of its own wraps goes, instead of resolving all of them again after any unmap or adjacent wrap anywhere. Frees, commits and streaming move wraps every frame (run `c8-a`'s wrap table grew ~3.3 a frame over 11,312 frames), and each of those used to force every segment recorded before it to re-resolve every address it named. Now a removal is recorded with the `wrap_id` it took and an arrival with the address it landed at (8,192 of each), and a segment that named neither keeps its stream. A root view that ended at an unmapped gap is the exception: a wrap arriving at exactly that address extends it, so it counts. A retired span counts as unmapping its own id, so the snowball a retirement used to be is gone, and MIXVI's list caches split the same way (an unmap clears wraps and root views, an adjacent wrap clears only root views). The frame's `metal cb cuts a frame` line reads `moves="unmap=N grow=N (per-wrap)"`, `resolved=` (segments resolved afresh) and `kept=` (segments submitted with what they recorded): `resolved` + `kept` is the frame's `segs`, and `moves` is how often the one-epoch rule would have re-resolved all of them. Past 8,192 records a segment resolves again, as before. `=0` is the one `MOVE_EPOCH` rule, for an A/B. Rules in `mix_gpu/src/epoch_rings.rs`, plain std, so its tests run on any host; from macbox-gdk `60c3ac4`. |

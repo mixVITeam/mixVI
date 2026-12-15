@@ -56,6 +56,11 @@ fi
 if [ -n "${FIXTURE_RUNTIME_EXE:-}" ]; then
     [ "$1" = "$FIXTURE_RUNTIME_EXE" ] && [ -s "$1" ] || exit 1
 fi
+if [ "${FIXTURE_CHECK_PRESET:-0}" = 1 ]; then
+    echo "${MIX_MIXVI_PROFILE-unset} ${MIX_BVH_BUILDER-unset} ${MIX_ALPHA_LIGHT-unset} ${MIX_AMBIENT-unset}" \
+        "${MIX_RAY_SKIP-unset} ${MIX_RENDER_SCALE-unset} ${MIX_METAL_FRAMEGEN-unset} ${MIX_OUTPUT-unset}" \
+        "${MIX_UI_SIZE-unset} ${MIX_METALFX_OUTPUT-unset} ${PRESET_OUTSIDE-unset}"
+fi
 EOF
 cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
 [ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || exit 3
@@ -114,6 +119,7 @@ unset MIX_WINDOWS_RUNTIME_DIR
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 unset MIX_METAL4_PREBUILD_ARCHIVE MIX_METAL_STRICT_ARCHIVE_WRITES
 unset MIX_METAL4_PREBUILD_MESH MIX_PREBUILD_PACK_GRAPHICS MIX_PREWARM_RETRY_ARCHIVE
+unset MIX_SET
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" MIX_METAL_DLL=fixture
 export MIX_MSC_LIB="$fixture/converter" MIX_MIXVI_PROFILE=1
@@ -128,6 +134,62 @@ check() {
         exit 1
     fi
 }
+
+# MIX_SET: what a preset hands the game, and what the launcher says about it.
+check_preset() {
+    got=$(MIX_SET="$1" sh "$fixture/tools/macos/play-main-mac.sh" --prebuild "$fixture/shader-pack" \
+        2>"$fixture/preset-log" | tail -1)
+    said=$(sed -n 's/^play-main-mac\.sh: //p' "$fixture/preset-log")
+    if [ "$got" != "$2" ] || [ "$said" != "$3" ]; then
+        printf 'preset <%s>: expected <%s> <%s>, got <%s> <%s>\n' "$1" "$2" "$3" "$got" "$said" >&2
+        exit 1
+    fi
+}
+mkdir -p "$fixture/tools/macos/sets"
+cat > "$fixture/tools/macos/sets/fixture.txt" <<'EOF'
+# label: Fixture
+MIX_AMBIENT=estimate
+MIX_RAY_SKIP=activate,shadow
+
+MIX_RENDER_SCALE=0.6667
+MIX_OUTPUT=1920x1080
+PRESET_OUTSIDE=1
+EOF
+# A name that would run a command if the launcher evaled it unchecked.
+printf 'MIX_A}" ]; touch "%s"; [ -n "${MIX_B=1\n' "$fixture/evaled" >> "$fixture/tools/macos/sets/fixture.txt"
+# What MIX_SET=../x would read if the name went unchecked.
+cp "$fixture/tools/macos/sets/fixture.txt" "$fixture/tools/macos/x.txt"
+(
+    export FIXTURE_CHECK_PRESET=1
+    unset MIX_AMBIENT MIX_RAY_SKIP MIX_RENDER_SCALE MIX_METAL_FRAMEGEN MIX_OUTPUT MIX_UI_SIZE
+    unset MIX_METALFX_OUTPUT PRESET_OUTSIDE
+    defaults='1 1 1 0 0 0.833334 unset 1280x720 1280x720 1920x1080 unset'
+    skipped='preset fixture: line 7 is not MIX_NAME=value; skipped
+preset fixture: line 8 is not MIX_NAME=value; skipped'
+    refused='no such preset (names are a-z, 0-9 and -); nothing applied'
+    check_preset '' "$defaults" ''
+    # The preset beats the profile's and the launcher's defaults.
+    check_preset fixture '1 1 1 estimate activate,shadow 0.6667 unset 1920x1080 1280x720 1920x1080 unset' \
+        "$skipped
+preset fixture: 4 settings"
+    # A value of your own beats the preset.
+    (export MIX_RENDER_SCALE=0.5
+        check_preset fixture '1 1 1 estimate activate,shadow 0.5 unset 1920x1080 1280x720 1920x1080 unset' \
+            "$skipped
+preset fixture: 3 settings, 1 already set")
+    check_preset ../x "$defaults" "MIX_SET=../x: $refused"
+    check_preset nope "$defaults" "MIX_SET=nope: $refused"
+    [ ! -e "$fixture/evaled" ]
+)
+# The shipped preset: every line of it is read as a setting.
+cp "$root/tools/macos/sets/m1-pro.txt" "$fixture/tools/macos/sets/"
+(
+    export FIXTURE_CHECK_PRESET=1
+    unset MIX_MIXVI_PROFILE MIX_AMBIENT MIX_RAY_SKIP MIX_RENDER_SCALE MIX_METAL_FRAMEGEN MIX_OUTPUT
+    unset MIX_UI_SIZE MIX_METALFX_OUTPUT PRESET_OUTSIDE
+    check_preset m1-pro '1 0 0 estimate activate,shadow 0.6667 0 1280x720 1280x720 1920x1080 unset' \
+        'preset m1-pro: 10 settings'
+)
 
 (
     export FIXTURE_PLAYBOOK=1 MIX_GAME_MODE=0 MIX_PLAYBOOK_BENCH=1 MIX_METAL_FRAMEGEN=1
@@ -360,7 +422,7 @@ grep -qx 'mixVI shader coverage 1 2' "$fixture/prepare.log"
 MIX_METAL_HUD=1 MIX_METAL_COMPILE_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.toml" \
     MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
     MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" MIX_KEY_PROMPTS=0 \
-    MIX_CONTROL_HOTKEYS=1 MIX_MOUSE_CAPTURE_TOGGLE=1 \
+    MIX_CONTROL_HOTKEYS=1 MIX_MOUSE_CAPTURE_TOGGLE=1 MIX_SET=fixture \
     MIX_SHOT_TIMES=120 MIX_SHOT_GAME=180,210 MIX_GIT_COMMIT=fixture MIX_GIT_BRANCH=main \
     MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_SEED_EARLY=1 MIX_PREWARM_IN_APP=0 MIX_METAL_SPARSE_SLOT_LOOKUPS=1 MIX_METAL_CANDIDATE_SLOT_SCAN=verify \
     MIX_METAL_BATCH_FORGET_WRAPS=1 MIX_LARP_PRIORITY_MATERIAL=1 MIX_METAL_STAGING_POOL_IDLE=1 MIX_METAL_ORDERED_RESTORE=1 MIX_METAL_SKIP_UNUSED_CLAMP_SCRATCH=1 \

@@ -152,6 +152,7 @@ config_id=
 # shaders or pipeline descriptors.
 # Early priorities change the order of preparation, and receipt reuse still
 # restores them through remember_early_pipelines.
+# A preset's name adds nothing: the settings it set are in the list below.
 profile=$(
     env | LC_ALL=C sort | sed -n \
         -e '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_LOG_FILE=/d; /^MIX_PREWARM_BUILD_ROOT=/d' \
@@ -181,6 +182,7 @@ profile=$(
         -e '/^MIX_DATA_DIR=/d; /^MIX_INPUT_SCRIPT=/d; /^MIX_INPUT_RECORD=/d; /^MIX_KEYS_FILE=/d; /^MIX_KEY_PROMPTS=/d' \
         -e '/^MIX_CONTROL_HOTKEYS=/d; /^MIX_MOUSE_CAPTURE_TOGGLE=/d' \
         -e '/^MIX_SHOTS=/d; /^MIX_SHOT_TIMES=/d; /^MIX_SHOT_GAME=/d' \
+        -e '/^MIX_SET=/d' \
         -e '/^MIX_GIT_COMMIT=/d; /^MIX_GIT_BRANCH=/d; /^MIX_/p'
 )
 archive_prebuild="${MIX_METAL_PREBUILD_ARCHIVE:-1}"

@@ -1,0 +1,17 @@
+# label: M1 Pro (16 GB)
+# mixlauncher: console=series-s titleOutput=1280x720 upscale=1920x1080 frameGen=0
+# Measured on a MacBook Pro M1 Pro with 16 GB (macOS 27.2.1, December 2026), at
+# about 10 fps median in gameplay. The console is a launch option rather than a
+# setting: add --console series-s, as measured.
+MIX_MIXVI_PROFILE=1
+MIX_BVH_BUILDER=0
+MIX_ALPHA_LIGHT=0
+MIX_AMBIENT=estimate
+# Keeps the reflection resolve: without it the open sea is not drawn.
+MIX_RAY_SKIP=activate,shadow
+MIX_RENDER_SCALE=0.6667
+MIX_METAL_FRAMEGEN=0
+# The title and its interface at 1280x720, upscaled by MetalFX to 1920x1080.
+MIX_OUTPUT=1280x720
+MIX_UI_SIZE=1280x720
+MIX_METALFX_OUTPUT=1920x1080
